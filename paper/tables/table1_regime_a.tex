@@ -1,0 +1,40 @@
+\begin{table}[t]
+\centering
+\caption{\textbf{Single-round multi-hop selection on $20$-passage pools.} \textbf{Panel A:} Fixed-cardinality ($k{=}|Y^+|$) Chain Recall (\%) and downstream frozen \texttt{Qwen3.5-4B/9B} Exact Match (\%, feeding top-$4$ passages for baseline rankers, dynamic $k{\in}[2,4]$ for \texttt{Scry} [$\bar{k}{=}3.4$] and \texttt{Pairwise-CE} [$\bar{k}{=}2.7$], and clamped decoded sets [$\bar{k}{=}2.4$] for \texttt{Decoded-SFT}; 3-seed means where noted, solo BF16 latency in ms). \textbf{Panel B:} Dynamic-set Passage F1, Exact-Set EM, and Chain Recall without knowing $|Y^+|$.}
+\label{tab:regime_a}
+\scriptsize
+\setlength{\tabcolsep}{3.3pt}
+\begin{tabular}{lccccccc}
+\toprule
+Controller / Checkpoint & \multicolumn{3}{c}{MuSiQue-dev ($N{=}2{,}417$)} & \multicolumn{2}{c}{2Wiki ZS ($N{=}1{,}000$)} & Hotpot ZS & Lat. \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}\cmidrule(lr){7-7}
+\multicolumn{8}{l}{\textit{Panel A: Fixed-Cardinality $k{=}|Y^+|$ Chain Recall and Downstream Frozen Answerer EM}} \\
+ & All & 3--4h & 4B / 9B EM & All & 4B / 9B EM & ($N{=}500$) & (ms) \\
+\midrule
+\texttt{bge-reranker-v2-m3} (0.6B, bs=20) & 26.2 & 14.8 & 34.0 / 36.9 & 25.3 & 21.9 / 24.6 & 71.6 & 14.8 \\
+\texttt{jina-reranker-v3} (0.6B, listwise) & 33.4 & 20.3 & 34.6 / 38.2 & 37.3 & 28.0 / 30.6 & 74.2 & 21.5 \\
+Frozen Qwen3.5-4B (B2) & 35.2 & 23.9 & 34.8 / 38.4 & 37.9 & 28.9 / 31.3 & 56.0 & 67.3 \\
+Qwen3.5-4B G2b LoRA & 32.4 & 18.4 & 37.2 / 41.1 & 44.6 & 32.8 / 35.4 & 46.4 & 69.7 \\
+Zero-Shot Decoded Listwise 4B (comp.) & 43.6 & 29.1 & 37.1 / 41.7 & 71.7 & 36.1 / 41.2 & 70.0 & 180.4 \\
+\texttt{stuff\_top20} (no routing) & -- & -- & 37.7 / 42.9 & -- & 28.8 / 33.4 & -- & -- \\
+Oracle gold passages & 100.0 & 100.0 & 52.8 / 56.7 & 100.0 & 45.9 / 50.7 & 100.0 & -- \\
+\midrule
+Pairwise-CE-0.8B (3-seed, matched) & 47.8 & 37.9 & 33.3 / 36.2 & 35.5 & 22.9 / 24.4 & 59.5 & 33.1 \\
+Decoded-SFT-0.8B (Seed 42, matched) & 55.6 & 42.0 & 40.0 / 43.2 & 65.0 & 32.2 / 34.1 & 63.2 & 178.6 / 70.0 \\
+Scry-0.8B standard (3-seed, bs=1) & 60.2 & 48.3 & 40.7 / 44.0 & 77.6 & 39.2 / 42.9 & 75.1 & 18.6 \\
+\textbf{Scry-0.8B qrepeat (3-seed, bs=1)} & \textbf{66.1} & \textbf{55.5} & \textbf{42.2 / 45.7} & \textbf{80.2} & \textbf{40.2 / 45.1} & \textbf{81.1} & \textbf{19.1} \\
+\textbf{Scry-0.8B qrepeat (3-seed, bidir)} & \textbf{68.7} & \textbf{58.6} & \textbf{42.7 / 46.2} & \textbf{84.6} & \textbf{41.3 / 45.9} & \textbf{84.2} & \textbf{31.3} \\
+Scry-0.8B-Omni (S42, QA+Code, bs=1) & 67.3 & 56.6 & 42.8 / 46.5 & 79.1 & 41.1 / 44.7 & 81.2 & 18.6 \\
+\midrule
+\multicolumn{8}{l}{\textit{Panel B: Dynamic-Set Selection without Oracle $|Y^+|$ (Passage F1, Exact-Set EM, and Dynamic Chain Recall \%)}} \\
+Controller / Threshold & F1 & Exact & Rec. ($k$) & F1 & Exact / Rec. & HP F1 / Exact & HP Rec. \\
+\midrule
+Pairwise-CE-0.8B (3-seed, locked $\tau$) & 75.0 & 33.1 & 46.8 (2.7) & 65.8 & 30.1 / 42.3 & 77.5 / 49.3 & 66.4 \\
+Decoded-SFT-0.8B (S42, raw unclamped) & 79.9 & 52.0 & 52.5 (2.2) & 84.0 & 62.9 / 62.9 & 77.1 / 53.8 & 55.0 \\
+Decoded-SFT-0.8B (S42, clamped $[2,4]$) & 80.7 & 53.7 & 54.1 (2.4) & 81.3 & 65.0 / 65.0 & 79.5 / 63.0 & 64.2 \\
+Scry-0.8B qrepeat (3-seed, locked $\tau{=}0.002$) & 79.4 & 30.5 & 77.7 (3.4) & 79.0 & 33.4 / 92.6 & 79.9 / 35.1 & 94.5 \\
+\textbf{Scry-0.8B qrepeat (3-seed, OOF $\tau_{f1}$)} & \textbf{84.0} & \textbf{51.1} & \textbf{67.4 (2.7)} & \textbf{88.5} & \textbf{68.0 / 85.4} & \textbf{88.5 / 69.2} & \textbf{87.2} \\
+\textbf{Scry-0.8B bidir (3-seed, OOF $\tau_{f1}$)} & \textbf{85.3} & \textbf{54.2} & \textbf{68.8 (2.7)} & \textbf{91.2} & \textbf{77.2 / 87.9} & \textbf{90.5 / 74.7} & \textbf{88.5} \\
+\bottomrule
+\end{tabular}
+\end{table}

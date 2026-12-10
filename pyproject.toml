@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scry"
+version = "0.1.0"
+description = "Scry: Zero-Decode Prefill Control for Multi-Hop Retrieval (Paper, Frozen Study, and Reproduction Package)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Antonio Fiumano", email = "antof@outlook.com" }]
+requires-python = ">=3.11"
+keywords = [
+    "llm",
+    "prefill-attention",
+    "multi-hop-retrieval",
+    "reranking",
+    "rag",
+    "gated-deltanet",
+    "hybrid-attention",
+    "quantization",
+]
+dependencies = [
+    "torch>=2.6.0",
+    "numpy>=1.26.0",
+    "transformers>=5.0.0",
+    "safetensors>=0.4.3",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "transformers>=5.0.0",
+    "datasets>=2.20.0",
+    "huggingface_hub>=0.24.0",
+    "safetensors>=0.4.3",
+    "pyarrow>=15.0.0",
+]
+fast-kernels = [
+    "flash-linear-attention",
+    "causal-conv1d",
+]
+int4 = [
+    "safetensors>=0.4.3",
+    "scipy>=1.12.0",
+]
+figures = [
+    "matplotlib>=3.8.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "matplotlib>=3.8.0",
+    "pyyaml>=6.0",
+]
+
+[project.urls]
+Repository = "https://github.com/repne/scry-paper"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["scry*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]

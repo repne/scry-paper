@@ -1,0 +1,73 @@
+name: CPU Audit, Tests, and LaTeX Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-verify-and-latex:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package with dev dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -e ".[dev]"
+
+      - name: Verify zero compiled PDFs tracked in Git
+        run: |
+          tracked_pdfs=$(git ls-files ':(glob)paper/*.pdf' 'release/*')
+          if [ -n "$tracked_pdfs" ]; then
+            echo "ERROR: Compiled PDFs or release outputs must not be tracked in Git:"
+            echo "$tracked_pdfs"
+            exit 1
+          fi
+
+      - name: Run zero-GPU CPU reproduction audit
+        run: python3 reproduce.py --cpu
+
+      - name: Run unit, adjoint, lock, and hygiene tests
+        run: pytest -v
+
+      - name: Regenerate tables and vector figures
+        run: |
+          python3 paper/generate_tables.py
+          python3 paper/generate_figures.py
+
+      - name: Install TeX Live and latexmk
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            latexmk \
+            texlive-latex-base \
+            texlive-latex-recommended \
+            texlive-latex-extra \
+            texlive-fonts-recommended \
+            texlive-bibtex-extra \
+            texlive-science
+
+      - name: Compile paper PDF
+        working-directory: paper
+        run: make pdf
+
+      - name: Upload compiled PDF as temporary workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paper-pdf-${{ github.sha }}
+          path: paper/main.pdf
+          retention-days: 14

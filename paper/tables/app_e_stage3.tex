@@ -1,0 +1,19 @@
+\begin{table}[h]
+\centering
+\caption{\textbf{Held-out \texttt{2Wiki} test split (\texttt{reserve\_half2}, $N{=}2{,}643$): BF16 vs.\ Mixed W4/W8 GPTQ and 3-seed Stage-1 comparison.} Bidirectional order-invariance: BF16 / W4W8 Hit Flip 8.44\% / 8.51\%, $|\text{Gap}|$ 0.51 / 0.39\,pp; $K{=}20$ sufficiency (BF16 / W4W8): $bs{=}1$ AUROC 0.9278 / 0.9276, Platt ECE 0.0527 / 0.0508; \texttt{bidir} AUROC 0.9379 / 0.9380, Platt ECE 0.0578 / 0.0595.}
+\label{tab:app_stage3}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lccccc}
+\toprule
+Test Arm ($N{=}2{,}643$, always-escalate) & Chain (\%) & $\Delta$ Ch & Qwen3.5-4B EM & Qwen3.5-9B EM & Llama-3.1-8B EM \\
+\midrule
+BM25 bs=1 (BF16 / W4W8) & 74.12 / 73.55 & -0.57 & 38.82 / 38.37 & 42.00 / 41.81 & 38.52 / 38.21 \\
+BM25 bidir (BF16 / W4W8) & 70.15 / 69.84 & -0.30 & 37.46 / 37.53 & 40.67 / 40.64 & 36.40 / 36.32 \\
+BGE-M3 bs=1 (BF16 / W4W8) & 65.30 / 65.27 & -0.04 & 36.17 / 36.21 & 39.99 / 39.88 & 35.91 / 36.21 \\
+BGE-M3 bidir (BF16 / W4W8) & 65.08 / 66.06 & +0.98 & 35.23 / 35.30 & 38.25 / 38.14 & 35.45 / 35.53 \\
+\midrule
+Stage-1 qrepeat 3-seed (BM25 bs=1) & 70.20$\pm$2.23 & -- & 37.08$\pm$1.01 & 39.92$\pm$1.30 & 36.46$\pm$1.07 \\
+\bottomrule
+\end{tabular}
+\end{table}

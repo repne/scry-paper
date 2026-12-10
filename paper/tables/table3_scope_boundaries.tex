@@ -1,0 +1,29 @@
+\begin{table}[t]
+\centering
+\caption{\textbf{Code retrieval and specification-checking evaluations (\texttt{Scry-0.8B-Omni}, Seed 42).} Top: single-hop code retrieval on \texttt{RepoBench-R} ($N{=}500$) and zero-shot $500$-token hunk localization on \texttt{SWE-bench\_Lite} ($N{=}300$, standard / aliased file paths). Bottom: zero-shot omission and contradiction probing ($N{=}300$) before and after full fine-tuning.}
+\label{tab:scope_boundaries}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lcccccc}
+\toprule
+Model / Arm & \multicolumn{3}{c}{RepoBench-R ($N{=}500$, $|Y^+|{=}1$)} & \multicolumn{3}{c}{SWE-bench\_Lite ZS ($N{=}300$)} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+ & Top-1 Std/Ali & Hit@3 & ms & Top-1 Std/Ali & Hit@3 Std/Ali & ms \\
+\midrule
+Last-2 BM25 & 18.2 / 18.8 & 47.2 & -- & 46.7 / 39.7 & 58.7 / 52.7 & -- \\
+\texttt{bge-m3} & 20.2 / 19.2 & 49.8 & -- & 67.0 / 54.7 & 82.0 / 70.7 & -- \\
+\texttt{jina-reranker-v3} (ZS) & 15.0 / 14.2 & 41.4 & -- & 82.7 / 78.3 & 93.3 / 89.3 & -- \\
+Pairwise-CE-0.8B-Omni & 52.6 / 51.8 & 78.8 & 18.4 & 67.7 / 57.7 & 86.0 / 78.7 & 68.7 \\
+Scry-0.8B-Omni (bs=1) & 52.2 / 48.8 & 77.4 & 17.8 & 59.0 / 46.7 & 79.3 / 61.7 & 25.1 \\
+Scry-0.8B-Omni (bidir) & 52.2 / 49.4 & 77.8 & 22.3 & 59.7 / 47.7 & 81.0 / 63.0 & 48.2 \\
+\midrule
+\textit{C2 Spec Checking ($N{=}300$)} & \multicolumn{2}{c}{Omissions} & \multicolumn{2}{c}{Contradictions} & \multicolumn{2}{c}{Overall} \\
+\midrule
+Frozen Qwen3.5-0.8B (null-draft 48h) & \multicolumn{2}{c}{98.7\%} & \multicolumn{2}{c}{48.0\%} & \multicolumn{2}{c}{73.3\%} \\
+Scry-0.8B-Omni backbone (null-draft 48h) & \multicolumn{2}{c}{83.3\%} & \multicolumn{2}{c}{26.0\%} & \multicolumn{2}{c}{54.7\%} \\
+Scry-0.8B-Omni ($w$-weighted 48h) & \multicolumn{2}{c}{82.7\%} & \multicolumn{2}{c}{24.0\%} & \multicolumn{2}{c}{53.3\%} \\
+Pairwise-CE-0.8B-Omni (argmin) & \multicolumn{2}{c}{78.7\%} & \multicolumn{2}{c}{43.3\%} & \multicolumn{2}{c}{61.0\%} \\
+\texttt{jina-reranker-v3} (argmin) & \multicolumn{2}{c}{90.0\%} & \multicolumn{2}{c}{34.7\%} & \multicolumn{2}{c}{62.3\%} \\
+\bottomrule
+\end{tabular}
+\end{table}

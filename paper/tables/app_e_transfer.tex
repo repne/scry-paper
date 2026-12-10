@@ -1,0 +1,18 @@
+\begin{table}[h]
+\centering
+\caption{\textbf{Front-end transfer across five frozen answering LLMs (\texttt{Scry-0.8B}, Seed 42).} Left: \texttt{MuSiQue} $d{=}50$ ($N{=}2{,}417$) EM (\%), passage token compression vs.\ \texttt{stuff\_top50}, and batched pipeline speedup. Right: two-round $398.5$K BM25 open-corpus EM (\%, \texttt{stuff\_top20} $\to$ \texttt{Scry bs=1}).}
+\label{tab:app_transfer}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lccccccc}
+\toprule
+Frozen Answerer & Top-50 & Jina-v3 & Scry bs1/bi & $\Delta$ vs 50 & Net Tok & Batch Spd & Open-Corpus EM \\
+\midrule
+Qwen3.5-4B & 31.4 & 29.5 & 38.4 / 38.4 & +7.0 & 12.3$\times$ & 4.3$\times$ & 12.4 $\to$ 33.4 (+21.0) \\
+Qwen3.5-9B & 34.9 & 32.2 & 41.4 / 41.4 & +6.5 & 12.3$\times$ & 6.1$\times$ & 14.5 $\to$ 38.2 (+23.7) \\
+Llama-3.1-8B & 21.8 & 27.2 & 35.7 / 35.9 & +13.9 & 12.3$\times$ & 6.0$\times$ & 12.5 $\to$ 37.0 (+24.5) \\
+Mistral-7B-v0.3 & 13.4 & 16.7 & 23.4 / 23.9 & +10.0 & 12.3$\times$ & 6.5$\times$ & 9.7 $\to$ 29.7 (+20.0) \\
+Qwen4-35B-A3B MoE & 42.8 & 37.4 & 47.5 / 48.1 & +4.7 & 12.3$\times$ & 7.5$\times$ & 22.3 $\to$ 42.5 (+20.2) \\
+\bottomrule
+\end{tabular}
+\end{table}

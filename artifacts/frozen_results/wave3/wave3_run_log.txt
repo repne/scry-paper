@@ -1,0 +1,4 @@
+2026-12-07T15:09:42Z | sha=8632032 | wave3_confirm_bank_only
+2026-12-07T15:10:24Z | sha=8632032 | wave3_confirm_qwen35_4b
+2026-12-07T15:10:33Z | sha=8632032 | wave3_confirm_llama31_8b
+2026-12-07T15:59:28Z | sha=8632032 | wave3_confirm_mistral7b_v03

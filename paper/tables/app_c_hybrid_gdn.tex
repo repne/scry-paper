@@ -1,0 +1,20 @@
+\begin{table}[h]
+\centering
+\caption{\textbf{Hybrid 3:1 GDN:FullAttn state--pointer mechanics.} Top: F2 state-only verbatim memory (4B, $N{=}250$, closed-book no-doc floor $4.0\%$ EM). Bottom: A3 exact backward GDN scattering adjoint ($N{=}500$ 2Wiki).}
+\label{tab:app_gdn}
+\scriptsize
+\begin{tabular}{llll}
+\toprule
+Experiment / Slice & Metric 1 & Metric 2 & Diagnostic \\
+\midrule
+F2 State-Only (npass\_2, 428 tok) & Full-KV: 48.4\% & GDN-only: 3.6\% & Retention: -0.9\% \\
+F2 State-Only (npass\_10, 1417 tok) & Full-KV: 40.0\% & GDN-only: 4.0\% & Retention: +0.0\% \\
+F2 State-Only (npass\_40, 5041 tok) & Full-KV: 32.0\% & GDN-only: 3.6\% & Retention: -1.4\% \\
+\midrule
+A3 GDN Adjoint (Qwen3.5-0.8B, 2Wiki) & GDN vs. Shuf: +14.4\,pp & Attn+GDN vs. Attn: +4.6\,pp & 95\% CI: [+1.6, +7.7] \\
+A3 GDN Adjoint (Qwen3.5-2B, 2Wiki) & GDN vs. Shuf: +16.6\,pp & Attn+GDN vs. Attn: +5.0\,pp & 95\% CI: [+1.9, +8.3] \\
+A3 GDN Adjoint (Qwen3.5-4B, 2Wiki) & GDN vs. Shuf: +20.2\,pp & Attn+GDN vs. Attn: +0.4\,pp & 95\% CI: [-2.4, +3.3] \\
+A3 GDN Adjoint (Qwen3.5-9B, 2Wiki) & GDN vs. Shuf: +18.2\,pp & Attn+GDN vs. Attn: +2.8\,pp & 95\% CI: [+0.2, +5.6] \\
+\bottomrule
+\end{tabular}
+\end{table}

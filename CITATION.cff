@@ -1,0 +1,36 @@
+cff-version: 1.2.0
+message: "If you use this software or reference the findings, please cite the accompanying paper."
+title: "Scry: Zero-Decode Prefill Control for Multi-Hop Retrieval"
+type: software
+authors:
+  - family-names: Fiumano
+    given-names: Antonio
+    email: antof@outlook.com
+repository-code: "https://github.com/repne/scry-paper"
+url: "https://github.com/repne/scry-paper"
+license: Apache-2.0
+version: 0.1.0
+date-released: "2026-12-10"
+keywords:
+  - llm
+  - prefill-attention
+  - multi-hop-retrieval
+  - context-routing
+  - gated-deltanet
+  - hybrid-attention
+  - rag
+abstract: >-
+  Manuscript, reproduction code, frozen prefill study modules,
+  verified raw per-item experimental artifacts, and zero-GPU verification suite
+  for "Scry: Zero-Decode Prefill Control for Multi-Hop Retrieval."
+preferred-citation:
+  type: article
+  title: "Scry: Zero-Decode Prefill Control for Multi-Hop Retrieval"
+  authors:
+    - family-names: Fiumano
+      given-names: Antonio
+      email: antof@outlook.com
+  year: 2026
+  month: 12
+  url: "https://github.com/repne/scry-paper"
+  notes: "Preprint and reproduction package"

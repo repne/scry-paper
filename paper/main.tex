@@ -1,0 +1,403 @@
+\documentclass[10pt,letterpaper]{article}
+
+\usepackage[margin=0.80in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{natbib}
+\usepackage{listings}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=teal!70!black,urlcolor=blue!70!black]{hyperref}
+
+\captionsetup{font=small,labelfont=bf,skip=4pt}
+\setlength{\parskip}{3pt}
+\setlength{\parindent}{0pt}
+\setlength{\textfloatsep}{9pt plus 2pt minus 2pt}
+\setlength{\floatsep}{7pt plus 2pt minus 2pt}
+\setlength{\intextsep}{7pt plus 2pt minus 2pt}
+\emergencystretch=2em
+
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{black!25},
+  backgroundcolor=\color{black!2},
+}
+
+\newcommand{\pp}{\,\text{pp}}
+\newcommand{\eg}{\emph{e.g.}}
+\newcommand{\ie}{\emph{i.e.}}
+\newcommand{\adasparse}{\texttt{AdaSparse-IDF}}
+\newcommand{\scry}{\texttt{Scry-0.8B}}
+\newcommand{\scryomni}{\texttt{Scry-0.8B-Omni}}
+\newcommand{\pwce}{\texttt{Pairwise-CE-0.8B}}
+
+% Load scalar numeric macros generated from raw artifacts
+\input{tables/macros.tex}
+
+\title{\bfseries Scry: Zero-Decode Prefill Control for Multi-Hop Retrieval}
+
+\author{Antonio Fiumano \\ \texttt{antof@outlook.com}}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Multi-hop retrieval-augmented generation usually comes down to a bad latency-versus-accuracy trade-off: either stuff dozens of passages into the answering LLM and pay for long-context prefill and distractor noise, or spend $70\text{--}180$\,ms per hop decoding follow-up search queries and passage IDs token by token. Probing six frozen models ($0.8\text{B}\text{--}9\text{B}$) shows that a single prefill pass already exposes cross-document links and missing bridge entities before any token is generated. Forcing extra \texttt{<think>} tokens does not sharpen this signal, and in hybrid $3{:}1$ Gated DeltaNet / Full-Attention backbones, verbatim look-back lives entirely in the full-attention layers. Left frozen, though, prefill probing is too weak at $0.8\text{B}$ and plateaus by $9\text{B}$. To make prefill routing practical, we move retrieval control out of the answering LLM into \scry{}, a standalone $0.8\text{B}$ sidecar ($533$\,MiB in mixed W4/W8 GPTQ) trained end-to-end with repeated-query framing, exact $O(L)$ full-attention tail readouts, and joint heads for set selection, sufficiency stopping, and bridge-term extraction. \scry{} runs in $18.6\text{--}19.5$\,ms per pass ($41.2$\,ms for a complete two-round BM25 search) with zero generated tokens, outperforming $5\times$-larger frozen and LoRA-adapted $4\text{B}$ rerankers as well as a matched autoregressive \texttt{Decoded-SFT-0.8B} selector at \DsftSlowCompX{}--\DsftSlowEagerX{}$\times$ lower latency. Masking out cross-passage attention inside just the six full-attention layers drops $3\text{--}4$-hop \texttt{MuSiQue} recall by $15.5\pp$ and zero-shot \texttt{2Wiki} recall by $25.1\pp$, showing that cross-candidate full-attention is crucial for multi-hop chaining. Placed ahead of five frozen LLMs ($4\text{B}$ to $35\text{B}$ MoE) without modifying answerer weights, \scry{} lifts Exact Match by $+4.7$ to $+24.5\pp$, and \scryomni{} reaches \SealedOmniChain{} chain recall (\SealedOmniEmFour{} $4\text{B}$ EM) on a held-out $2{,}643$-question open-corpus \texttt{2Wiki} test split.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Answering a multi-hop question over a large corpus requires three retrieval decisions: selecting the subset of candidate passages that link together into an evidence chain, detecting when an intermediate hop is still missing, and extracting bridge terms for a follow-up query when the first retrieval pass falls short. Standard retrieval-augmented generation (RAG) pipelines \citep{lewis2020rag} handle this in one of two expensive ways. Context stuffing dumps $20\text{--}50$ retrieved passages straight into the answering LLM, paying high prefill latency while losing accuracy to distractors \citep{liu2024lost}. Iterative pipelines instead generate search queries, reasoning traces, or passage identifiers one token at a time \citep{trivedi2023ircot,jiang2023flare,asai2024selfrag,su2024dragin,meng2025dps,jin2025searchr1}. That avoids stuffing, but serial decoding is memory-bandwidth-bound on every hop, and small models ($0.8\text{B}\text{--}4\text{B}$) routinely emit malformed or off-target queries.
+
+Non-generative rerankers sidestep token decoding, but none of them cover the full multi-hop loop. Pairwise cross-encoders such as \texttt{bge-reranker-v2-m3} \citep{chen2024bgem3} score each passage in isolation and cannot follow an entity link from one document to another. Listwise LLM rerankers such as \texttt{RankGPT} \citep{sun2023rankgpt}, \texttt{RankZephyr} \citep{pradeep2023rankzephyr}, and \texttt{FIRST} \citep{reddy2024first} compare candidates jointly, while state-of-the-art single-pass rerankers like \texttt{jina-reranker-v3} \citep{wang2025jinav3} and \texttt{BlockRank} \citep{gupta2025blockrank} eliminate multi-token decoding, yet they either block cross-candidate interaction or lack any mechanism to detect missing hops and fire a second search. On the other side, multi-hop set selectors such as \texttt{SetR} \citep{lee2025setr} still decode autoregressively, while multi-hop dense encoders \citep{xiong2021mdr,khattab2021baleen}, graph indices \citep{gutierrez2024hipporag,gutierrez2025hipporag2}, and closed-pool beam cross-encoders \citep{zhang2024beamretrieval} rely on multi-step encoding, offline graph builds, or closed candidate pools.
+
+We wanted to know whether a small, separate model could handle all three control decisions in one zero-decode prefill pass, fast enough to sit ahead of any frozen LLM as a local sidecar. Section~\ref{sec:frozen} starts by measuring what frozen transformers already compute during prefill across six checkpoints ($0.8\text{B}\text{--}9\text{B}$) and hybrid $3{:}1$ Gated DeltaNet / Full-Attention architectures, pinpointing both why full-attention layers carry verbatim look-back and why frozen probing hits a scaling wall. Building on those measurements, Section~\ref{sec:method} introduces \scry{}, a standalone $0.8\text{B}$ prefill controller built on \texttt{Qwen3.5-0.8B} that leverages repeated-query framing (\texttt{qrepeat}), four read sentinels mapped to unused vocabulary IDs, exact $O(L)$ tail-attention readouts over the six full-attention layers, and three lightweight heads trained jointly end-to-end.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.90\textwidth]{figures/fig1_hero_overview.pdf}
+  \caption{\textbf{Breaking past the frozen prefill ceiling and transferring across five frozen LLMs.}
+  \textbf{(A)} Open-corpus \texttt{2Wiki} BM25 Chain Recall across model scales. Under two-passage probing ($N{=}1{,}500$; Appendix~\ref{app:scaling}), frozen \texttt{Qwen3.5} reading plateaus near $43.5\%$ between $4\text{B}$ and $9\text{B}$ as decoded query generation catches up ($45.7\%$). On $20$-passage two-round dev retrieval ($N{=}1{,}000$), trained \scry{} ($533$\,MiB mixed W4/W8) reaches $69.7\%$ in $41.2$\,ms solo, beating a $5\times$-larger frozen $4\text{B}$ listwise probe ($55.3\%$) and a $4\text{B}$ Q/K-LoRA reranker ($63.5\%$); \scryomni{} reaches $74.1\%$ on the held-out test split ($N{=}2{,}643$).
+  \textbf{(B)} Placing \scry{} ahead of five frozen answering LLMs ($4\text{B}$ to $35\text{B}$ MoE) lifts EM by $+4.7$ to $+13.9\pp$ on $50$-passage \texttt{MuSiQue} ($9.7\text{--}10.1\times$ prompt / $12.3\times$ passage compression vs.\ \texttt{stuff\_top50}) and by $+20.0$ to $+24.5\pp$ on two-round $398.5\text{K}$-passage \texttt{2Wiki} BM25 retrieval (vs.\ \texttt{stuff\_top20}).}
+  \label{fig:hero}
+\end{figure}
+
+The rest of the paper evaluates four questions (Sections~\ref{sec:regime_a}--\ref{sec:boundaries}):
+\begin{itemize}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
+  \item \textbf{Single-round set selection and causal mechanism:} Controlled comparisons on identical \texttt{MuSiQue} training schedules against a pairwise cross-encoder (\pwce{}) and a fine-tuned generative selector (\texttt{Decoded-SFT-0.8B}), paired with a FlexAttention \citep{dong2024flexattention} mask ablation showing that cross-candidate full-attention accounts for almost all of the multi-hop gain.
+  \item \textbf{Two-round open-corpus search and quantization:} Zero-decode bridge extraction and second-round reranking over a $398.5\text{K}$-passage \texttt{2Wiki} corpus, evaluated on both development data and a held-out $2{,}643$-question test split in BF16 and $533$\,MiB mixed W4/W8 GPTQ.
+  \item \textbf{Front-end transfer across frozen answerers:} Plug-and-play routing ahead of five frozen LLMs from four model families (\texttt{Qwen3.5-4B/9B}, \texttt{Llama-3.1-8B}, \texttt{Mistral-7B-v0.3}, and \texttt{Qwen4-35B-A3B} MoE), measuring accuracy, prompt compression, single-query latency, and batched throughput.
+  \item \textbf{Where it falls flat:} Failure modes on single-hop and zero-shot code localization, backbone drift on zero-shot specification probing, and when early stopping hurts over fast in-RAM indices.
+\end{itemize}
+
+\section{Prefill Attention in Frozen and Hybrid Models}
+\label{sec:frozen}
+
+Before training a controller, we measured how much retrieval signal a frozen language model already computes during prefill, how hybrid recurrent-attention stacks store that signal, and where zero-shot probing breaks down (Appendices~\ref{app:wave3}--\ref{app:negatives} delve into the full tables and derivations).
+
+\subsection{What Frozen Prefill Already Sees}
+\label{sec:frozen_wall}
+
+Even without fine-tuning, query-to-passage attention from a single reading pass carries clear cues about missing bridge entities and context sufficiency across $0.8\text{B}\text{--}9\text{B}$ models (Table~\ref{tab:app_scaling}). Fitting a simple linear combination of attention heads on $400$ \texttt{MuSiQue} \citep{trivedi2022musique} examples yields a lightweight IDF-weighted term extractor (\adasparse{}\footnote{Labeled \texttt{AdaSparse K=8} in our code and artifacts; unrelated to the learned neural sparse encoder of \citet{xie2026adasparse}.}) that outperforms autoregressive query generation from $0.8\text{B}$ through $4\text{B}$ on \texttt{2WikiMultihopQA} \citep{ho2020constructing}, \texttt{HotpotQA} \citep{yang2018hotpotqa}, and \texttt{MuSiQue}. On missing-hop detection at $0.8\text{B}$, a ridge probe over per-head attention mass reaches $0.819$ AUROC, compared to $0.578$ for zero-shot decoded Yes/No prompts.
+
+To check that this frozen signal holds up outside small development slices, we evaluated \adasparse{} on a $2{,}642$-question \texttt{2Wiki} validation split (Appendix~\ref{app:wave3}, Table~\ref{tab:app_wave3}) over a $398.5\text{K}$-passage corpus pooled from the \texttt{2Wiki} paragraphs, where first-stage top-20 BM25 recovers both gold passages only about a quarter of the time. On frozen \texttt{Qwen3.5-4B}, single-stream attention probing reaches $41.3\%$ Chain Recall and $25.5\%$ end-to-end EM, beating decoded query rewriting by $+4.2$ to $+8.6\pp$ recall while cutting prefill tokens by $1.7\times$ and single-query latency by $1.4\text{--}1.8\times$. Moreover, the same probing setup transfers cleanly to \texttt{Llama-3.1-8B} and \texttt{Mistral-7B-v0.3}.
+
+One obvious question is whether letting a frozen model ``think'' before reading sharpens its attention readout. We tested this by forcing \texttt{Qwen3.5-0.8B} and \texttt{4B} to generate $k \in \{8, 16, 32, 64, 128\}$ \texttt{<think>} tokens ($89\text{--}1{,}715$\,ms) before measuring prefill attention (Appendix~\ref{app:scaling}). It does not help. None of the budgets beat $k{=}0$ ($17\text{--}34$\,ms): every point difference stays at or below $+0.5\pp$, and none of the paired $95\%$ confidence intervals \citep{tango1998equivalence} clear zero. Whatever cross-document linking a frozen model does, it already does on the initial prefill pass.
+
+\subsection{How Hybrid 3:1 GDN / Full-Attention Layers Split the Work}
+\label{sec:hybrid_mech}
+
+\texttt{Qwen3.5} interleaves three Gated DeltaNet (GDN) linear-recurrence layers with each softmax Full-Attention layer: $18$ GDN and $6$ FullAttn layers at $0.8\text{B}$, and $24$ GDN and $8$ FullAttn layers at $4\text{B}$ \citep{yang2025gateddeltanet,qwen2026qwen35}. Prior work on state-space copying and hybrid models suggests a sharp division of labor between fixed-size recurrent state and explicit KV memory \citep{jelassi2024repeat,afendulev2026attention,lee2026linear}. Three interventions on \texttt{Qwen3.5} make this concrete for retrieval (Appendix~\ref{app:gdn}, Table~\ref{tab:app_gdn} and Figure~\ref{fig:app_gdn}):
+
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
+  \item \textbf{Verbatim look-back lives in Full-Attention.} Zeroing out the document KV entries in the eight FullAttn layers of \texttt{Qwen3.5-4B} while leaving all $24$ GDN recurrent states untouched collapses open-book QA from $48.4\%$ EM down to $3.6\text{--}4.0\%$ across $428\text{--}5{,}041$-token prompts, matching the $4.0\%$ no-document closed-book baseline.
+  \item \textbf{Recurrent pointers fade across multi-passage pools.} Propagating an exact $O(L d_k)$ backward scattering adjoint through the GDN state recurrence recovers a modest pointer signal on short two-passage prefixes ($+4.6$ to $+5.0\pp$ at $0.8\text{B}/2\text{B}$), but degrades recall across every model size once the pool grows to $10\text{--}20$ candidates ($-3.0$ to $-14.8\pp$).
+  \item \textbf{Token-level KV eviction breaks up answer spans.} Using attention scores to prune individual KV tokens down to a $25\%$ budget discards $60.1\%$ of gold passage tokens on $20$-passage pools and costs $4.0\pp$ EM relative to keeping intact passages.
+\end{enumerate}
+
+These three results largely dictate \scry{}'s design: we leave the $75\%$ GDN layers to act as fast linear-time context mixers, read routing and bridge signals strictly from the $25\%$ FullAttn layers, and route intact passages rather than pruning individual KV entries.
+
+\subsection{Where Frozen Reading Stalls}
+\label{sec:frozen_ceiling}
+
+Despite carrying useful zero-shot signal, frozen prefill attention runs into three practical ceilings. First, on $20$-candidate pools, frozen \texttt{Qwen3.5-0.8B} reaches only $33.0\%$ chain recall, trailing a standard \texttt{BGE-M3} bi-encoder ($34.2\%$). Second, using frozen \texttt{Qwen3.5-4B} as a listwise reranker (\texttt{B2} in Table~\ref{tab:regime_a}, a discardable attention read branch over candidate snippets) costs $67.3$\,ms per pass yet roughly ties plain top-$10$ passage stuffing on \texttt{2Wiki} EM ($32.0\%$ vs.\ $33.0\%$). Third, scaling frozen two-passage reading from $4\text{B}$ to $9\text{B}$ flattens out while autoregressive query generation catches up or overtakes it (Figure~\ref{fig:hero}A and Table~\ref{tab:app_scaling}): at $9\text{B}$, decoded queries pull ahead on \texttt{2Wiki} ($45.7\%$ vs.\ $43.5\%$) and \texttt{SWE-bench} ($67.3\%$ vs.\ $56.7\%$) and match prefill probing on \texttt{HotpotQA} ($46.8\%$ vs.\ $47.0\%$) and \texttt{MuSiQue} ($44.1\%$ vs.\ $43.5\%$). If we want reliable multi-hop routing out of a sub-billion-parameter model, probing frozen heads is not enough; we have to train the attention weights directly.
+
+\section{Scry: A Dedicated Zero-Decode Prefill Controller}
+\label{sec:method}
+
+Fine-tuning the answering LLM itself to route passages is awkward in practice: it shifts generation behavior, ties retrieval gains to one specific reader, and still burns $4\text{B}\text{--}35\text{B}$ prefill compute on every candidate pool. Decoupling control into a standalone $0.8\text{B}$ prefill sidecar (\scry{}) avoids all three issues and leaves the reader's weights untouched.
+
+\subsection{Repeated-Query Framing and Exact \texorpdfstring{$O(L)$}{O(L)} Tail Attention}
+\label{sec:arch}
+
+In a causal decoder, earlier passages cannot attend to later ones, and placing the question only at the beginning lets query conditioning fade over long candidate lists. Following recent work on echo embeddings \citep{springer2025echo} and prompt repetition \citep{leviathan2025promptrep}, we sandwich the candidate passages between two copies of the question (\texttt{query\_prefix\_repeat}, or \texttt{qrepeat}) followed by four read sentinels:
+\begin{equation}
+  X = \big[\, Q;\; C_1;\; C_2;\; \dots;\; C_K;\; Q;\; \langle\text{read\_rank}\rangle,\langle\text{read\_hop}\rangle,\langle\text{read\_suff}\rangle,\langle\text{read\_span}\rangle \,\big].
+  \label{eq:framing}
+\end{equation}
+The leading question $Q$ guides how candidates are encoded during the causal sweep, while the trailing $Q$ refreshes query context once all $K$ passages are in view. The four read sentinels $\mathcal{R}$ are assigned to unused token IDs (\texttt{248300..248303}) in \texttt{Qwen3.5}'s $248{,}320$-entry embedding matrix and initialized from the mean embedding of four task-aligned seed words each (\eg, \texttt{rank/relevant/evidence/document} for $\langle\text{read\_rank}\rangle$, \texttt{sufficient/complete/enough/answerable} for $\langle\text{read\_suff}\rangle$), avoiding any vocabulary resize. Taking a max pool across $\mathcal{R}$ gives Heads~1 and~3 a multi-query readout, while the final hidden state at $\langle\text{read\_suff}\rangle$ also feeds Head~2. Although this framing works on any causal transformer, a hybrid $3{:}1$ GDN/FullAttn backbone keeps memory and latency low because tail attention only needs to be read from six layers.
+
+Specifically, \texttt{Qwen3.5-0.8B} has six FullAttn layers $\mathcal{L}_{\text{full}} = \{3, 7, 11, 15, 19, 23\}$, each with $H_q{=}8$ query heads and $H_{kv}{=}2$ KV heads ($M{=}48$ query heads in total). Materializing full $O(L^2)$ attention maps during training quickly blows up VRAM on $20\text{--}50$-passage prompts. We run the backbone itself under standard fused FlashAttention/SDPA kernels \citep{dao2024flashattention2}, attach a lightweight hook on $\mathcal{L}_{\text{full}}$ to capture post-norm, post-MRoPE query and key vectors, and compute exact differentiable FP32 softmax attention strictly from the $|\mathcal{R}|{=}4$ sentinel positions over all preceding tokens:
+\begin{equation}
+  A_{\text{tail}}^{(h)}[r, t] = \operatorname{softmax}_{t \le \text{pos}(r)}\!\left( \frac{\langle q^{(h)}_{\text{pos}(r)},\, k^{(h)}_t \rangle}{\sqrt{d_h}} \right).
+  \label{eq:atail}
+\end{equation}
+Because $|\mathcal{R}|{=}4$, $A_{\text{tail}} \in \mathbb{R}^{B \times M \times 4 \times L}$ takes $O(L)$ memory ($\approx 12$\,MB at $L{=}4{,}096$) while matching dense $O(L^2)$ attention to $<10^{-5}$ in forward and backward passes.
+
+Let $\mathcal{I}_k$ be the token span of candidate $k$ and $\mathcal{I}_{\text{cand}} = \bigcup_{k=1}^K \mathcal{I}_k$. To prevent attention sinks \citep{xiao2024streamingllm} on prompt delimiters and the repeated question from dominating the readout, we pool across the four sentinels, restrict to candidate tokens, and renormalize ($\epsilon{=}10^{-8}$):
+\begin{equation}
+  \tilde{a}^{(h)}_t = \max_{r \in \mathcal{R}} A_{\text{tail}}^{(h)}[r, t], \qquad
+  r^{(h)}_t = \frac{\tilde{a}^{(h)}_t}{\sum_{t' \in \mathcal{I}_{\text{cand}}} \tilde{a}^{(h)}_{t'} + \epsilon}, \qquad t \in \mathcal{I}_{\text{cand}}.
+  \label{eq:renorm}
+\end{equation}
+A learned log-linear projection across the $M{=}48$ heads assigns each candidate token a score $s_t = w^\top \log(\max(r_t, 10^{-6})) + b$. Passage scores aggregate the top $m{=}8$ tokens per candidate via log-sum-exp ($\tau{=}1$), which then map to calibrated selection probabilities:
+\begin{equation}
+  S_k = \operatorname{logsumexp}_{t \in \operatorname{Top}_m(\mathcal{I}_k)}\!\left( s_t / \tau \right), \qquad
+  q_k = \sigma\!\left( \alpha_0 S_k + \alpha_1 (S_k - \max_{k'} S_{k'}) + \beta_0 \right).
+  \label{eq:pool}
+\end{equation}
+
+\subsection{Joint Heads and Training Setup}
+\label{sec:training}
+
+We train all $0.8\text{B}$ backbone parameters and three readout heads jointly in BF16 without gradient checkpointing ($\approx 17.3$\,GB VRAM, $27$\,minutes for one epoch of $2{,}993$ steps on a single GPU) under total loss $\mathcal{L} = \mathcal{L}_{\text{Head1}} + \mathcal{L}_{\text{Head2}} + 0.5\,\mathcal{L}_{\text{Head3}}$:
+
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
+  \item \textbf{Head 1 (Multi-Positive Set Selection):} Standard single-label cross-entropy pits positive passages against one another, suppressing a second gold hop whenever the first scores well. We instead train $S_k$ and $q_k$ with $\mathcal{L}_{\text{Head1}} = \mathcal{L}_{\text{ListNet}} + 0.5\,\mathcal{L}_{\text{margin}} + 0.5\,\mathcal{L}_{\text{BCE}}$ \citep{cao2007listnet}, comparing each gold passage $i \in Y^+$ only against the negative set $Y^-$ ($\{i\} \cup Y^-$):
+  \begin{equation}
+    \mathcal{L}_{\text{ListNet}} = \frac{1}{|Y^+|}\sum_{i \in Y^+}\log\!\Big(1 + \sum_{j \in Y^-} e^{S_j - S_i}\Big), \qquad
+    \mathcal{L}_{\text{margin}} = \frac{1}{|Y^+||Y^-|}\sum_{i \in Y^+,\, j \in Y^-}\max\!\big(0,\, 1 - (S_i - S_j)\big).
+    \label{eq:head1_loss}
+  \end{equation}
+  At inference time, candidates with $q_k > \tau_{\text{sel}}$ are selected, clamped to $k \in [2, 4]$. We choose $\tau_{\text{sel}}$ on \texttt{MuSiQue-dev} to maximize $\text{ChainRecall} - 0.01\,\bar{k}$ over a log-linear grid starting at $0.002$; recall-oriented \scry{} lands near the $0.002\text{--}0.0023$ grid floor (selecting $\bar{k}{=}3.43$ passages on \texttt{MuSiQue}---retaining $77.7\%$ vs.\ $78.8\%$ fixed-$k{=}4$ recall while dropping $14\%$ of passages---and $3.5\text{--}3.7$ on open-corpus/$d{=}50$ pools), whereas \pwce{} and \scry{} \texttt{standard} calibrate to $\tau_{\text{sel}}{=}0.05$ ($\bar{k}{=}2.7$).
+  \item \textbf{Head 2 (Sufficiency Stopping):} Following work on sufficient-context detection \citep{joren2025sufficient} and latent prefill probes \citep{xie2025knowing}, we concatenate $[h_{\langle\text{read\_suff}\rangle}, H_M, \text{top2}_M, S_{(1:6)}]$ ($1{,}126$ features combining the sentinel hidden state, length-normalized per-head candidate-token entropy $H_M^{(h)} = -\sum_{t \in \mathcal{I}_{\text{cand}}} r_t^{(h)}\log r_t^{(h)} / \log|\mathcal{I}_{\text{cand}}|$, sum of the top-2 candidate-level attention masses $\text{top2}_M^{(h)}$ over $\sum_{t\in\mathcal{I}_k} r_t^{(h)}$, and the top six passage scores) and pass them through \texttt{LayerNorm} and a two-layer GELU MLP trained with BCE ($\mathcal{L}_{\text{Head2}}$) to predict $P(\text{sufficient}\mid Q, C_{1:K})$. During training, dropped gold hops are replaced with hard distractors so candidate count stays fixed at $K{=}20$ and cannot leak the label. Post-training, we fit a two-parameter Platt scaler \citep{platt1999probabilistic} $\sigma((z + b)/T)$ on \texttt{MuSiQue-dev}, producing a default stopping threshold (\texttt{id\_tau\_stop}) and an optional prior-adjusted threshold (\texttt{bayes\_prior\_pi025}) for open-corpus traffic where fewer Turn-1 pools are sufficient.
+  \item \textbf{Head 3 (Bridge-Term Extraction):} Reusing the token scores $s_t$, a two-parameter monotone affine head $\ell_t^{\text{span}} = \exp(\gamma) s_t + b_{\text{span}}$ is trained with binary cross-entropy ($\mathcal{L}_{\text{Head3}}$, $\text{pos\_weight}{=}20$, loss weight $0.5$) to highlight missing-hop bridge entity spans inside the visible Hop-1 passages. Feeding bridge supervision directly through $s_t$ sharpens $A_{\text{tail}}$ so \adasparse{} can pull up to eight IDF-weighted Turn-2 query terms straight from the prefill pass, combined with the original question under sparse weight $\beta{=}6.0$ for BM25 (or appended to the question for dense BGE-M3).
+\end{enumerate}
+
+\textbf{Training Data and Controls.} Stage-1 \scry{} (Seeds $42\text{--}44$) trains on $23{,}938$ constant-$K{=}20$ pools derived solely from \texttt{MuSiQue-train}: $19{,}938$ multi-hop pools subjected to constant-$K$ hop dropout ($50\%$ full chains, $35\%$ single-hop dropped, $15\%$ all-gold dropped, backfilled with hard BM25 distractors) plus $4{,}000$ synthetic $1$-hop calibration pools ($2{,}000$ positive, $2{,}000$ negative, built from \texttt{MuSiQue-train} hop-$0$ decompositions with zero gold-paragraph overlap against \texttt{MuSiQue-dev}). \texttt{2Wiki} and \texttt{HotpotQA} remain strictly zero-shot; each checkpoint's locked $\tau_{\text{sel}}$ ($0.0020\text{--}0.0023$ for \texttt{qrepeat}, $0.05$ for \texttt{standard}/\pwce{}) and Platt parameters $(T, b)$ are fit on \texttt{MuSiQue-dev} and held fixed everywhere else. To isolate the architecture from training data, both our pairwise baseline (\pwce{}) and our autoregressive baseline (\texttt{Decoded-SFT-0.8B}) consume the exact same per-step training batches as \scry{}. Stage-2 \scryomni{} warm-starts from Seed~42 and trains for $2{,}500$ additional steps on a mix of $10\text{K}$ \texttt{MuSiQue} replay, $8\text{K}$ \texttt{RepoBench-R} \citep{liu2024repobench} pools, and $2\text{K}$ AST-extracted Python docstring-to-implementation pools (with docstrings stripped from candidate bodies and $40\%$ path-aliasing dropout, holding out \texttt{mwaskom/seaborn} and \texttt{SWE-bench} \citep{jimenez2024swebench}).
+
+\subsection{Inference Modes and Mixed W4/W8 Quantization}
+\label{sec:runtime}
+
+Timings below are measured on an idle RTX PRO 6000 Blackwell (600W). Every checkpoint supports two inference modes without retraining:
+\begin{itemize}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
+  \item \textbf{Fast mode (\texttt{bs=1} eager BF16):} $18.6\text{--}19.5$\,ms median on $20$-passage pools ($18.6\text{--}19.1$\,ms in Stage-1/2 \texttt{MuSiQue} sweeps; $19.5$\,ms in the Stage-3 SDK benchmark; $39.9\text{--}42.3$\,ms at $50$ passages). Combined with in-RAM BM25 \citep{robertson2009bm25} ($2.17$\,ms median over $398.5\text{K}$ passages), a full two-round $2\times 20$ retrieval loop finishes in $41.15$\,ms solo ($2\times 19.49 + 2.17$\,ms; $34.4$\,ms in-loop). Because fused Triton GDN and FlashAttention kernels already dominate runtime, eager execution slightly outperforms \texttt{torch.compile} ($20.4\text{--}21.5$\,ms median) while avoiding variable-length CUDA-graph warmup spikes.
+  \item \textbf{Order-invariant mode (\texttt{bs=2 --bidir-ensemble}):} Runs forward and reversed candidate orders together in one batch of $2$ ($30.1\text{--}31.8$\,ms at $d{=}20$) and averages aligned candidate logits.
+\end{itemize}
+
+Because a local sidecar usually shares GPU memory with the answering model, we also wrote a standalone mixed W4/W8 GPTQ exporter (\texttt{gptq\_w4w8\_gdn8}; \citealp{frantar2023gptq}) calibrated solely on \texttt{MuSiQue}, with no \texttt{bitsandbytes} dependency. SwiGLU MLPs, token embeddings, and GDN \texttt{in\_proj\_z} use $4$-bit Cholesky-GPTQ; FullAttn \texttt{v/o\_proj} and GDN \texttt{in\_proj\_qkv/out\_proj} use per-channel INT8; and the remaining $57.2$\,MiB of BF16 weights (FullAttn \texttt{q/k\_proj} routing projections, norms, sentinels, small GDN gate/conv tensors \texttt{in\_proj\_a/b} and \texttt{conv1d}, and \texttt{ScryHeads}) stay unquantized. This cuts resident memory $2.7\times$ from $1{,}436.2$\,MiB to $532.9$\,MiB ($538.0$\,MiB CUDA allocated) at $21.0$\,ms solo latency ($+1.5$\,ms over BF16 because our dependency-free linear layer dequantizes INT4 weights to BF16 before \texttt{F.linear} rather than using fused W4A16 GEMM kernels).
+
+\section{Single-Round Multi-Hop Selection and Mechanism}
+\label{sec:regime_a}
+
+We first evaluate single-round passage selection on unrooted $20$-candidate pools across in-domain \texttt{MuSiQue-dev} ($N{=}2{,}417$, including $1{,}165$ $3\text{--}4$-hop questions) and zero-shot \texttt{2Wiki} ($N{=}1{,}000$) and \texttt{HotpotQA} ($N{=}500$), scoring downstream answers with standard \texttt{SQuAD} Exact Match \citep{rajpurkar2016squad}.
+
+\input{tables/table1_regime_a.tex}
+
+\paragraph{Comparison Against Rerankers and Pairwise Training (Table~\ref{tab:regime_a}, Panel~A).}
+Averaged across three seeds, \scry{} (\texttt{qrepeat bs=1}) reaches $66.1\%$ fixed-$k$ Chain Recall on \texttt{MuSiQue} ($55.5\%$ on $3\text{--}4$-hop questions), $80.2\%$ on zero-shot \texttt{2Wiki}, and $81.1\%$ on zero-shot \texttt{HotpotQA} in $19.1$\,ms. Compared to \pwce{} trained on the exact same batches, \scry{} improves recall by $+17.6\pp$ on $3\text{--}4$-hop \texttt{MuSiQue} and $+44.7\pp$ on \texttt{2Wiki}. It also substantially outperforms off-the-shelf \texttt{jina-reranker-v3} ($21.5$\,ms; $+32.7$ to $+42.9\pp$ on \texttt{MuSiQue} and \texttt{2Wiki}) and zero-shot listwise decoding with \texttt{Qwen3.5-4B} ($180.4$\,ms; $+22.5\pp$ on \texttt{MuSiQue} at $9.4\times$ lower latency). Bidirectional ensembling ($31.3$\,ms) adds another $+2.6$ to $+4.4\pp$ recall across all three datasets. When \scry{}'s dynamic selections feed frozen \texttt{Qwen3.5-4B} and \texttt{9B} readers, accuracy beats full $20$-passage stuffing (\texttt{stuff\_top20}) on every benchmark while trimming prompts by $4.3\times$ ($622$ vs.\ $2{,}706$ tokens on \texttt{MuSiQue}).
+
+\paragraph{Comparison Against Fine-Tuned Autoregressive Selection.}
+To test whether supervised decoding closes the gap \citep{meng2025dps}, we fine-tuned \texttt{Qwen3.5-0.8B} on the identical Seed-42 batch schedule to emit selected passage IDs, sufficiency, and bridge terms as structured text (\texttt{Decoded-SFT-0.8B}). Fine-tuning fixes formatting completely ($100\%$ valid parses), yet \texttt{Decoded-SFT-0.8B} still trails Seed-42 \scry{} by $+10.6$ to $+17.2\pp$ on fixed-$k$ recall, by $+18.6$ to $+24.9\pp$ at matched top-$4$ recall (\scry{} $78.8\%/94.6\%/95.0\%$ vs.\ \texttt{Decoded-SFT} $60.2\%/69.7\%/73.2\%$ across \texttt{MuSiQue}/\texttt{2Wiki}/\texttt{HotpotQA}, and $66.3\%$ for \pwce{} on \texttt{MuSiQue}), by $+2.0$ to $+9.5\pp$ on downstream $4\text{B}$ EM across closed-pool and open-corpus dev tasks (noting that dynamic selection feeds $\bar{k}{=}3.4$ passages for \scry{} vs.\ $2.4$ clamped for \texttt{Decoded-SFT} and $2.7$ for \pwce{}), and by $3\times$ on zero-shot \texttt{2Wiki} sufficiency calibration error ($0.058$ vs.\ $0.163$ ECE; \citealp{guo2017calibration}), while running \DsftSlowCompX{}--\DsftSlowEagerX{}$\times$ slower (\DsftCompMs{}\,ms compiled, \DsftEagerMs{}\,ms eager).
+
+Digging into two-round BM25 retrieval (\DsftBmChain{} Chain Recall for \texttt{Decoded-SFT} vs.\ $71.3\%$ for \scryomni{}) shows both where decoding holds up and where it breaks down. On the $81.6\%$ of questions where \texttt{Decoded-SFT} emits a non-empty bridge query, its Turn-2 candidate pool recovers the complete gold chain nearly as often as \scryomni{}'s on the same subset ($76.7\%$ vs.\ $78.3\%$); on the remaining $18.4\%$ where it outputs \texttt{Bridge: none}, however, its Turn-2 pool ceiling collapses to $29.9\%$ vs.\ $63.6\%$ for \scryomni{}, leaving a $7.5\pp$ overall pool-ceiling gap ($68.1\%$ vs.\ $75.6\%$). The larger drop still happens at selection time: given a Turn-2 pool that already holds the gold chain, \scryomni{} picks out all required hops $94.3\%$ of the time vs.\ $56.4\%$ for \texttt{Decoded-SFT} under dynamic selection (where \texttt{Decoded-SFT} emits only $1.43$ raw passages on average), and still $95.6\%$ vs.\ $63.1\%$ at matched top-$4$ cardinality. Scoring the whole pool in parallel in Head~1 matters much more than generating cleaner search queries.
+
+\paragraph{Dynamic Set Selection Without Knowing $|Y^+|$ (Table~\ref{tab:regime_a}, Panel~B).}
+In deployment, the number of required hops $|Y^+|$ is unknown. At our default recall-oriented threshold $\tau_{\text{sel}}{=}0.002$, \scry{} selects $3.4$ passages on average so the downstream reader rarely misses a bridge hop ($77.7\text{--}94.5\%$ dynamic recall), which naturally lowers exact-set precision relative to \texttt{Decoded-SFT} ($2.2$ passages on average). If exact subset recovery is the goal instead, raising the inference threshold to maximize F1 via $5$-fold cross-validation on \texttt{MuSiQue-dev} ($\tau_{f1}$, with no retraining or \texttt{2Wiki} tuning) trims average selection size to $2.7$ passages and lifts \scry{} to $84.0\text{--}88.5\%$ Passage F1 ($85.3\text{--}91.2\%$ bidirectional), surpassing \texttt{Decoded-SFT} on F1 across all three datasets and on zero-shot Exact-Set EM. Closed-pool multi-step cross-encoders such as \texttt{Beam Retrieval} \citep{zhang2024beamretrieval} still achieve higher in-domain Exact-Set EM on \texttt{MuSiQue} ($77.4\text{--}79.3\%$, at $125\text{--}196$\,ms on $10$-passage \texttt{HotpotQA} pools), trading latency and open-corpus bridge extraction for iterative closed-pool search.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.90\textwidth]{figures/fig2_mechanism_order.pdf}
+  \caption{\textbf{Why cross-candidate full-attention matters, and how bidirectional ensembling reduces order bias.}
+  \textbf{(A)} Single-factor FlexAttention mask ablation (\texttt{block\_diag\_flex}, Seed~42 on \texttt{standard} framing): preventing candidate passages from attending to one another inside the $6$ FullAttn layers while leaving all $18$ GDN layers and global query/sentinel attention intact drops \texttt{MuSiQue} recall back to pairwise levels ($-11.0\pp$ on 2-hop, $-15.5\pp$ on 3--4-hop) and cuts zero-shot \texttt{2Wiki} recall by $-25.1\pp$.
+  \textbf{(B)} Order sensitivity across three random shuffles: averaging forward and reversed orders in a single \texttt{bs=2} pass (\texttt{bidir}) cuts \texttt{MuSiQue}/\texttt{2Wiki} Hit Flip rates to $5.9\%/8.9\%$ and directional $|B{\to}A - A{\to}B|$ gaps to $0.5/1.3\pp$.}
+  \label{fig:mech_order}
+\end{figure}
+
+\paragraph{Causal Mechanism: Cross-Candidate Full-Attention.}
+Why does \scry{} gain $18\text{--}45\pp$ over \pwce{} when both share the same $0.8\text{B}$ backbone and training batches? To isolate the mechanism, we trained a single-factor ablation (\texttt{block\_diag\_flex}, Figure~\ref{fig:mech_order}A) using FlexAttention \citep{dong2024flexattention} on standard framing $[C_1,\dots,C_K; Q; \mathcal{R}]$. Inside the six FullAttn layers, candidate tokens are restricted to attend causally only within their own passage, while the trailing question and sentinels still attend to all candidates and all $18$ causal GDN layers remain completely unmasked.
+
+Cutting those cross-candidate FullAttn edges erases $97\%$ of the listwise gain over \pwce{} on $3\text{--}4$-hop \texttt{MuSiQue} ($50.0\% \to 34.6\%$, vs.\ $34.1\%$ for \pwce{}; $-15.5\pp$) and $61\%$ of the gain on $2$-hop zero-shot \texttt{2Wiki} ($77.5\% \to 52.4\%$, $-25.1\pp$), while also reducing two-round open-corpus BM25 recall by $12.3\pp$ and Head-2 AUROC from $0.911$ to $0.816$. Letting the sentinels compare isolated candidates at the tail still helps on $2$-hop questions ($+15.9\pp$ over independent pairwise scoring on \texttt{2Wiki}), where both passages often touch the question directly. Once a chain spans three or four hops, though, that shortcut breaks down, showing why passages need to attend to one another inside the full-attention layers.
+
+\paragraph{Candidate Order Sensitivity.}
+Like other causal listwise rerankers \citep{tang2024permsc}, single-pass \scry{} (\texttt{bs=1}) depends on passage order when pools are randomly shuffled: on \texttt{2Wiki} dev (3-seed mean), recall is $13.0\pp$ higher when the bridge passage precedes the answer passage than when reversed ($87.0\%$ vs.\ $74.0\%$, compared to a $30.3\pp$ directional gap for \texttt{jina-reranker-v3}; Figure~\ref{fig:mech_order}B), and $14.7\pp$ higher ($87.7\%$ vs.\ $73.0\%$) for \scryomni{} on the held-out \texttt{2Wiki} test split. Running \texttt{bs=2 --bidir} ($31.3\text{--}31.8$\,ms) averages forward and reversed passes without retraining, shrinking the directional gap to $0.47\pp$ on \texttt{MuSiQue}, $1.26\pp$ on \texttt{2Wiki} dev, and $0.51\pp$ on the \texttt{2Wiki} test split.
+
+\section{Open-Corpus Search and Cross-Model Transfer}
+\label{sec:regime_b}
+
+Closed-pool benchmarks assume all gold hops already sit inside the initial top-$20$ list. We next test two-round retrieval over the $398.5\text{K}$-passage \texttt{2Wiki} corpus, front-end transfer across five frozen LLMs on $50$-passage pools, and Head-2 stopping behavior.
+
+\input{tables/table2_regime_b_sealed.tex}
+
+\subsection{Two-Round Open-Corpus Retrieval and Held-Out Evaluation}
+\label{sec:open_corpus}
+
+On the \texttt{2Wiki} development split (Table~\ref{tab:regime_b_sealed}, Panel~A), single-round top-$20$ retrieval contains the full gold chain on only $24.5\%$ of questions with BM25 and $31.5\%$ with BGE-M3, capping $1$-round \texttt{jina-reranker-v3} below $24\%$ recall and $16\%$ $4\text{B}$ EM. Running two zero-decode passes with \scry{} (\texttt{always-escalate}) raises Chain Recall to $69.7\%$ on BM25 and $65.4\%$ on BGE-M3 ($71.3\%$ and $66.4\%$ for \scryomni{}). Under matched $K{=}20$ two-round BM25 retrieval on dev, the $0.8\text{B}$ controller beats our $5\times$-larger frozen $4\text{B}$ listwise probe ($55.3\%$, $67.3$\,ms/pass on the matched unrooted benchmark) by $+14.4\pp$ and the $4\text{B}$ rank-$4$ FullAttn Q/K-LoRA reranker (\texttt{G2b}, \citealp{hu2022lora}; $63.5\%$, $69.7$\,ms/pass) by $+6.2\pp$ (Figure~\ref{fig:hero}A).
+
+On the held-out \texttt{2Wiki} test split ($N{=}2{,}643$; Table~\ref{tab:regime_b_sealed}, Panel~B), \scryomni{} (\texttt{bs=1}, BM25) recovers \SealedOmniChain{} of gold chains (out of a $78.13\%$ Turn-2 pool ceiling) and reaches \SealedOmniEmFour{} EM with \texttt{Qwen3.5-4B} (\SealedOmniEmNine{} with \texttt{9B}, \SealedOmniEmLlama{} with \texttt{Llama-3.1-8B}) in $41.15$\,ms solo, while compressing prompts $3.70\times$ ($4.30\times$ on passage tokens) relative to \texttt{stuff\_top20}. Compared against baselines on the same split, it beats two-round frozen $4\text{B}$ \adasparse{} by \SealedWaveThreeDiffCh{}\pp{} recall (\SealedWaveThreeCiCh{}, \SealedWaveThreeDiffEm{}\pp{} $4\text{B}$ EM), single-round \texttt{jina-reranker-v3} by \SealedJinaDiffCh{}\pp{} recall (\SealedJinaDiffEm{}\pp{} EM), and two-round pseudo-relevance-feedback \texttt{jina-reranker-v3} ($56.3$\,ms, \SealedJinaPrfChain{} recall) by \SealedJinaPrfDiffCh{}\pp{} recall (\SealedJinaPrfDiffEm{}\pp{} EM). Across the three Stage-1 \scry{} seeds, recall averages \SealedLineageMeanPm{} (\SealedLineageMin{}--\SealedLineageMax{}\%) with \SealedLineageEmFourPm{} $4\text{B}$ EM (Table~\ref{tab:app_stage3}); we suspect \scryomni{}'s $\sim 3.9\pp$ edge comes mostly from the extra $2{,}500$ steps of \texttt{MuSiQue} replay rather than positive transfer from code.
+
+One surprise in Table~\ref{tab:regime_b_sealed} is that single-pass \texttt{bs=1} actually beats bidirectional \texttt{bs=2} on two-round BM25 ($74.1\%$ vs.\ $70.1\%$ recall). The reason is mechanical: Turn-1 BM25 usually ranks Hop-1 anchor passages near the top of the list, and our Turn-2 union keeps retained Turn-1 passages ahead of newly retrieved Hop-2 candidates, so the Turn-2 pool naturally lands in the causal Bridge-before-Answer order that \texttt{bs=1} prefers ($87.7\%$ on the test split), whereas \texttt{bidir} averages it with the reversed pass ($73.0\%$). In practice, \texttt{bs=1} ($19.5$\,ms) is a better fit for rank-ordered iterative pools, and \texttt{bs=2 --bidir} ($31.8$\,ms) for unordered single-round pools.
+
+\paragraph{Mixed W4/W8 GPTQ Parity.}
+Routing quality also stays robust under mixed W4/W8 quantization. On the held-out test split, the $532.9$\,MiB checkpoint tracks BF16 closely across all $12$ reader-EM combinations on \texttt{Qwen3.5-4B}, \texttt{9B}, and \texttt{Llama-3.1-8B}, staying within $[-0.45, +0.30]\pp$ (primary $4\text{B}$ EM difference: \SealedIntFourDiffEm{}\pp{}, $95\%$ CI \SealedIntFourCiEm{}), with BM25 \texttt{bs=1} Chain Recall within \SealedIntFourDiffCh{}\pp{} (\SealedIntFourCiCh{}; \SealedIntFourDiffChKFour{}\pp{} at fixed $k{=}4$; Table~\ref{tab:app_stage3}).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.90\textwidth]{figures/fig3_transfer_pareto.pdf}
+  \caption{\textbf{Transfer across five frozen LLMs at $d{=}50$ and Head-2 escalation trade-offs.}
+  \textbf{(A)} Placing \scry{} (Seed~42, \texttt{bs=1}) in front of five frozen LLMs on $50$-passage \texttt{MuSiQue} ($N{=}2{,}417$) lifts EM by $+4.7$ to $+13.9\pp$ over \texttt{stuff\_top50} while shrinking prompts $9.7\text{--}10.1\times$ ($12.3\times$ on passage tokens) and speeding up single-query \texttt{bs=1} latency by $2.1\text{--}3.3\times$ ($4.3\text{--}7.5\times$ batched throughput).
+  \textbf{(B)} Head-2 sufficiency routing on open-corpus \texttt{2Wiki} dev (3-seed mean): ranking Turn-2 escalations by $P(\text{sufficient})$ gains $+8.0\pp$ (BM25) and $+8.8\pp$ (BGE-M3) recall over random escalation at a $50\%$ query budget.}
+  \label{fig:transfer_pareto}
+\end{figure}
+
+\subsection{Transfer Across Five Frozen Answering LLMs}
+\label{sec:transfer}
+
+Because \scry{} hands the reader plain text passages rather than soft prompts or modified KV caches, a single checkpoint (Seed~42) drops seamlessly in front of \texttt{Qwen3.5-4B}, \texttt{Qwen3.5-9B}, \texttt{Llama-3.1-8B-Instruct} \citep{grattafiori2024llama3}, \texttt{Mistral-7B-Instruct-v0.3} \citep{jiang2023mistral}, and \texttt{Qwen4-35B-A3B} MoE ($\approx 3\text{B}$ active / $35\text{B}$ total parameters; \citealp{qwen2026qwen4}).
+
+On $50$-passage \texttt{MuSiQue} prompts ($\approx 6.6\text{K}$ tokens; Figure~\ref{fig:transfer_pareto}A and Table~\ref{tab:app_transfer}), \scry{} ($41.9$\,ms solo) keeps an average of $3.68$ passages, cutting total prompt tokens by $9.7\text{--}10.1\times$ ($12.3\times$ in passage tokens) compared to \texttt{stuff\_top50}. Exact Match improves on all five models, from $+4.7\pp$ on \texttt{Qwen4-35B-A3B} ($42.8\% \to 47.5\%$) to $+13.9\pp$ on \texttt{Llama-3.1-8B} ($21.8\% \to 35.7\%$), beating \texttt{jina-reranker-v3} by $+6.7$ to $+10.0\pp$ across the board. End-to-end single-query (\texttt{bs=1}) latency drops by \BsOneSpeedMin{}--\BsOneSpeedMax{}$\times$ relative to reading all $50$ passages (\BsOneSpeedFourB{}$\times$ on $4\text{B}$, \BsOneSpeedNineB{}$\times$ on $9\text{B}$, \BsOneSpeedLlama{}$\times$ on \texttt{Llama-8B}, \BsOneSpeedMistral{}$\times$ on \texttt{Mistral-7B}, and \BsOneSpeedMoE{}$\times$ on \texttt{Qwen4-35B}), while batched serving throughput rises $4.3\text{--}7.5\times$. Simple \texttt{top-10} truncation is faster ($\approx 85$\,ms on $4\text{B}$), but throws away $80\%$ of an unordered \texttt{MuSiQue} $d{=}50$ pool and loses $27.3\pp$ $4\text{B}$ EM ($11.5\%$ vs.\ $38.8\%$) even on rank-ordered open-corpus \texttt{2Wiki} BM25 retrieval. On two-round $398.5\text{K}$ \texttt{2Wiki} retrieval, \scry{} lifts EM across the same five models by $+20.0$ to $+24.5\pp$ over \texttt{stuff\_top20} on BM25 ($+17.8$ to $+22.7\pp$ on BGE-M3), reaching $42.5\%$ EM with \texttt{Qwen4-35B-A3B} versus $22.3\%$ stuffed.
+
+\subsection{Sufficiency Calibration and When to Skip Early Stopping}
+\label{sec:head2_pareto}
+
+Fitting a two-parameter Platt scaler on \texttt{MuSiQue-dev} curbs worst-seed cross-dataset logit drift relative to single-parameter temperature scaling \citep{guo2017calibration} (e.g., \texttt{standard} Seed~44 drops from $0.121$ to $0.065$ ECE, while the \texttt{qrepeat} $3$-seed mean stays comparable at $0.0602$ vs.\ $0.0599$ $T$-only; Table~\ref{tab:app_cal}), transferring zero-shot to the held-out \texttt{2Wiki} test split with $0.928\text{--}0.938$ AUROC and $0.051\text{--}0.060$ ECE across BF16/W4W8 and \texttt{bs=1}/\texttt{bidir} modes (Table~\ref{tab:app_stage3}). Ranking queries by $P(\text{sufficient})$ lifts recall at a $50\%$ second-round budget by $+8.9$ to $+10.3\pp$ over random escalation on the test split (Figure~\ref{fig:transfer_pareto}B).
+
+Even a well-calibrated stopping head, though, is a bad trade when every query needs multiple hops and local search is cheap. Because \texttt{2Wiki} contains zero $1$-hop questions (only $26.0\%$ of Turn-1 BM25 pools already hold both gold passages) and in-RAM BM25 takes $2.17$\,ms, stopping $47.5\%$ of queries at \texttt{id\_tau\_stop} saves roughly $10$\,ms on average while sacrificing $14.5\pp$ Chain Recall ($74.1\% \to 59.6\%$) and $5.9\pp$ $4\text{B}$ EM ($38.8\% \to 33.0\%$). When the index sits in RAM, running both passes (\texttt{always-escalate}, $41.2$\,ms) is the obvious default; Head~2 only earns its keep on mixed $1$-hop/multi-hop traffic or higher-latency ($100\text{--}500$\,ms) remote search APIs.
+
+\section{Failure Modes and Limitations}
+\label{sec:boundaries}
+
+\input{tables/table3_scope_boundaries.tex}
+
+\paragraph{Where Scry Does Not Win (Table~\ref{tab:scope_boundaries}).}
+Training \scryomni{} jointly on QA and code preserves multi-hop QA accuracy ($+1.2\pp$ on \texttt{MuSiQue} over Stage-1 Seed~42), but shows three clear boundaries:
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
+  \item \textbf{Single-hop and zero-shot code retrieval:} On single-hop \texttt{RepoBench-R} ($|Y^+|{=}1$, $N{=}500$), \scryomni{} essentially ties matched \pwce{}\texttt{-Omni} ($52.2\%$ vs.\ $52.6\%$ Top-1). On zero-shot \texttt{SWE-bench\_Lite} ($N{=}300$, framed as $20$ pre-patch $500$-token hunks per issue), it trails \texttt{jina-reranker-v3} by $-23.7\pp$, \pwce{} by $-8.7\pp$, and \texttt{bge-m3} by $-8.0\pp$, and drops another $17.7\pp$ Hit@3 when file paths are aliased ($79.3\% \to 61.7\%$). Cross-candidate full-attention helps when multiple passages have to be composed ($|Y^+|\ge 2$), not when matching an issue report to a single file; multi-hop call-graph or symbol-definition chaining is a better target for future code routing.
+  \item \textbf{Backbone specialization drift:} End-to-end fine-tuning degrades the base model's zero-shot \texttt{C2} specification-checking probe ($N{=}300$, testing whether a candidate draft omits or contradicts prompt requirements; bottom of Table~\ref{tab:scope_boundaries}), dropping omission detection from $98.7\%$ to $83.3\%$ and contradiction detection from $48.0\%$ to $26.0\%$.
+  \item \textbf{Remaining open-corpus gap:} On the held-out \texttt{2Wiki} test split, \scryomni{}'s \SealedOmniEmFour{} $4\text{B}$ EM still sits $10.4\pp$ below feeding the $2$-passage ground-truth oracle ($49.2\%$ EM), reflecting both first-stage BM25 misses ($78.1\%$ Turn-2 pool ceiling) and imperfect selection.
+\end{enumerate}
+
+\paragraph{Scope and Trade-offs.}
+A few caveats are worth stating plainly. First, we only train \scry{} on the hybrid \texttt{Qwen3.5-0.8B} backbone and do not train a matched pure-attention $0.5\text{B}\text{--}1\text{B}$ control. Second, to keep GPU cost reasonable, only Stage-1 \scry{} and \pwce{} were trained across three seeds; Stage-2 \scryomni{}, \texttt{Decoded-SFT-0.8B}, the \texttt{block\_diag\_flex} mask ablation, and the five-answerer transfer sweep use a single seed (Seed~42). Third, some control arms have deliberate or practical asymmetries: \pwce{} uses standard $[C; Q]$ framing (without \texttt{qrepeat}) and runs single-round without PRF in open-corpus evaluation, \texttt{block\_diag\_flex} was ablated on \texttt{standard} rather than \texttt{qrepeat} framing, and fine-grained component ablations ($4$ vs.\ $1$ sentinel, dropping Head~3 or the $1$-hop calibration mix, or training Stage-1 longer to isolate \scryomni{}'s $+3.9\pp$ edge) remain for future work. Fourth, our open-corpus evaluation tests $2$-hop \texttt{2Wiki} over a pooled $398.5\text{K}$-passage corpus rather than $3\text{--}4$-hop multi-round open-corpus \texttt{MuSiQue} or a $21\text{M}$-passage full-Wikipedia dump, and Head~2's latency savings on slow remote APIs or mixed $1$-hop/multi-hop traffic are not benchmarked end-to-end here. Fifth, all latencies are measured on a 600W RTX PRO 6000 Blackwell GPU, so absolute timings will scale up on smaller consumer cards (though relative speedups and the $533$\,MiB W4/W8 footprint remain directly relevant). Finally, the $4\text{B}$ frozen/LoRA probes and \texttt{Decoded-SFT-0.8B} were run on the development splits only, and we did not benchmark directly against $4\text{B}$ \texttt{QRRanker} \citep{li2026qrranker}, fine-tuned external $0.6\text{B}$ rerankers, or graph/dense multi-hop pipelines \citep{xiong2021mdr,khattab2021baleen,gutierrez2024hipporag}.
+
+\paragraph{Practical Use Cases Beyond Wikipedia QA.}
+We benchmark on multi-hop QA and code datasets because they provide explicit ground-truth chains, but a $533$\,MiB sidecar that reads $20\text{--}50$ chunks in $\approx 20$\,ms is useful anywhere retrieved snippets only make sense together. In production pipelines, it can trim fetched web pages or RAG chunks locally before paying per-token fees on a frontier LLM API, or select connected MCP/API tool schemas and table DDLs (while flagging missing foreign-key tables) for agents and text-to-SQL. The same pattern fits linking alerts, logs, and recent diffs during incident triage, or checking multi-document compliance and clinical records where Head~2 acts as an insufficient-evidence gate and the token scores $s_t$ give free span-level attribution.
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Prefill Attention Probing and Decoding-Free Reranking.}
+Several recent studies show that frozen LLM attention heads already encode retrieval and grounding cues during prefill, including \emph{Retrieval Head} \citep{wu2025retrievalhead}, \emph{ICR} \citep{chen2025icr}, \emph{QRHead} \citep{zhang2025qrhead}, \emph{Read the Route} \citep{liu2026readtheroute}, and \emph{IN-Retriever} \citep{song2026inretriever}. Within the broader decoding-free reranker landscape, \emph{BlockRank} \citep{gupta2025blockrank} accelerates in-context ranking by isolating candidates from one another; our FlexAttention ablation shows that isolating candidates breaks down once passages must be chained across three or four hops. Closest to our trained attention readout are \emph{QRRanker} \citep{li2026qrranker} and \emph{HeadRank} \citep{wang2026headrank}, which align attention heads for single-pass listwise reranking; \scry{} extends end-to-end head-readout training to multi-positive set selection, calibrated sufficiency stopping, and zero-decode second-round bridge extraction.
+
+\paragraph{Listwise Rerankers, Context Pruners, and Set Selectors.}
+Generative LLM rerankers such as \emph{RankGPT} \citep{sun2023rankgpt} and \emph{RankZephyr} \citep{pradeep2023rankzephyr} decode passage permutations token by token, \emph{FIRST} \citep{reddy2024first} reduces ranking to single-token logits, and permutation self-consistency \citep{tang2024permsc} averages multiple orderings much like our two-sequence bidirectional pass. Dedicated listwise encoders (\texttt{jina-reranker-v3}, \citealp{wang2025jinav3}; \texttt{Qwen3-Reranker}, \citealp{zhang2025qwen3embedding}) and context pruners (\emph{Provence}, \citealp{chirkova2025provence}) target single-round scoring or compression without open-corpus query expansion, while explicit set selectors such as \emph{SetR} \citep{lee2025setr} and \texttt{DPS} \citep{meng2025dps} rely on autoregressive generation.
+
+\paragraph{Multi-Hop Retrieval, Adaptive Stopping, and Hybrid KV Memory.}
+Open-corpus multi-hop systems typically chain hops through iterative dense encoders (\emph{MDR}, \citealp{xiong2021mdr}; \emph{Baleen}, \citealp{khattab2021baleen}; \emph{Beam Retrieval}, \citealp{zhang2024beamretrieval}), offline knowledge graphs (\emph{HippoRAG}, \citealp{gutierrez2024hipporag,gutierrez2025hipporag2}), or multi-turn query generation and RL agents (\emph{IRCoT}, \citealp{trivedi2023ircot}; \emph{FLARE}, \citealp{jiang2023flare}; \emph{Self-RAG}, \citealp{asai2024selfrag}; \emph{DRAGIN}, \citealp{su2024dragin}; \emph{Search-R1}, \citealp{jin2025searchr1}). Separate lines of work route or halt retrieval based on complexity or sufficiency (\emph{Adaptive-RAG}, \citealp{jeong2024adaptiverag}; \emph{CRAG}, \citealp{yan2024crag}; \citealp{joren2025sufficient,xie2025knowing}), or compress and reuse KV/recurrent states in long-context and hybrid models (\emph{SnapKV}, \citealp{li2024snapkv}; \emph{StreamingLLM}, \citealp{xiao2024streamingllm}; \emph{aLoRA}, \citealp{greenewald2025alora}; \emph{HYPIC}, \citealp{liu2026hypic}; \emph{GateSight}, \citealp{li2026gatesight}). \scry{} instead folds set routing, sufficiency estimation, and next-hop term extraction into one small decoupled controller ahead of an unmodified reader.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+Frozen transformers already surface cross-document links during their initial prefill pass, and in hybrid recurrent-attention models that verbatim look-back lives almost entirely in the full-attention layers, yet probing frozen heads hits a hard ceiling well before $9\text{B}$. Pulling retrieval control out of the answering LLM into a small, end-to-end trained prefill controller gets past that wall without paying autoregressive decode latency. At $0.8\text{B}$ parameters ($533$\,MiB in mixed W4/W8 GPTQ), \scry{} runs a $20$-passage pass in $\sim 19$\,ms and a two-round open-corpus BM25 search in $41.2$\,ms with zero generated tokens, beating $5\times$-larger $4\text{B}$ probes and matched autoregressive SFT while lifting five frozen readers out of the box. More broadly, treating prefill routing as a fast local sidecar is a practical way to keep multi-step retrieval cheap whenever candidate chunks only make sense together.
+
+\clearpage
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\clearpage
+\appendix
+
+\section{Frozen Single-Stream Probing on \texttt{2Wiki} (\texttt{confirm\_half1}, \texorpdfstring{$N{=}2{,}642$}{N=2,642})}
+\label{app:wave3}
+
+Before training \scry{}, we evaluated our frozen prefill attention probe (\emph{Wave-3} in the release artifacts) on $2{,}642$ unseen \texttt{2Wiki} questions (\texttt{confirm\_half1}, disjoint from both \texttt{dev\_1500} and the held-out \texttt{reserve\_half2} test split) over the $398.5\text{K}$-passage corpus (Section~\ref{sec:frozen_wall}).
+
+\input{tables/app_a_wave3.tex}
+
+\paragraph{Single-Stream Branch Protocol.}
+Given a two-passage Turn-1 prefix $[H; F; P_1; P_2]$, we snapshot the hybrid KV/GDN cache, append a short ($\approx 18$-token) question branch to record max query-to-document attention $r_{h,t}$ across all FullAttn heads $h$, log-standardize each head via $z_{h,t} = (\log\max(r_{h,t}, 10^{-6}) - \mu_h)/\sigma_h$, and compute token weights $a_t = \operatorname{softmax}_t(w^\top z_{\cdot,t} + b)$ using linear head weights fit on $400$ \texttt{MuSiQue} items. After right-widening ($w_r{=}2$, taking the max over $[t{-}w_r, t]$) and normalizing across passages, we sum max token mass per unique word $u$, weight by $\text{IDF}(u)$, and keep up to $K{=}8$ terms (\adasparse{}). Restoring the prefix cache leaves reader generation unchanged ($0.00\pp$ EM drift; Appendix~\ref{app:gdn}) before appending Turn-2 passages $(P_3, P_4)$ and decoding the answer.
+
+On \texttt{Qwen3.5-4B}, \texttt{LIVE-Ada8} outperforms every baseline in Table~\ref{tab:app_wave3} ($+4.20\pp$ Chain Recall over \texttt{GB-w4} up to $+22.45\pp$ over TF-IDF PRF, with all paired $95\%$ Tango CIs strictly above zero), and transfers with consistent gains over non-\texttt{GQ4} baselines on \texttt{Llama-3.1-8B} and \texttt{Mistral-7B-v0.3}. In the optional fusion rows, \texttt{DS(Span+Ada8)} combines \adasparse{} with contiguous entity spans decoded from $a_t$ via a two-state generalized-likelihood-ratio Viterbi detector \citep{lorden1971procedures,forney1973viterbi} under Dempster--Shafer combination \citep{shafer1976mathematical}, while \texttt{DS(Ada8+GQ4)} pairs \adasparse{} with decoded queries to improve over \texttt{GQ4} across all three model families.
+
+\section{Frozen Scaling Across Tasks and Forced \texttt{<think>} Sweep}
+\label{app:scaling}
+
+Table~\ref{tab:app_scaling} reports the $0.8\text{B}\to 9\text{B}$ frozen comparison between prefill attention readouts and decoded text outputs summarized in Sections~\ref{sec:frozen_wall} and~\ref{sec:frozen_ceiling}.
+
+\input{tables/app_b_scaling.tex}
+
+\paragraph{Architecture Tiers and Forced \texttt{<think>} Tokens (Exp.~A2).}
+In \texttt{Qwen3.5}'s $3{:}1$ GDN/FullAttn design ($d_h{=}256$ FullAttn, $d_k{=}d_v{=}128$ GDN), the \texttt{0.8B} and \texttt{2B} checkpoints share a $24$-layer / $48$-head FullAttn layout ($6$ FullAttn layers $\times 8$ query heads, $18$ GDN layers; $d_{\text{model}}{=}1{,}024$ and $2{,}048$), while \texttt{4B} and \texttt{9B} share a $32$-layer / $128$-head layout ($8$ FullAttn layers $\times 16$ query heads, $24$ GDN layers; $d_{\text{model}}{=}2{,}560$ and $4{,}096$). Pure-attention \texttt{Llama-3.1-8B} and \texttt{Mistral-7B-v0.3} expose $32\times 32 = 1{,}024$ query heads. When forcing $k \in \{8, 16, 32, 64, 128\}$ \texttt{<think>} tokens ($89\text{--}1{,}715$\,ms) before reading prefill attention on \texttt{Qwen3.5-0.8B} and \texttt{4B}, every setting lies within $\le +0.5\pp$ of $k{=}0$ ($17\text{--}34$\,ms) with all $95\%$ Tango CIs spanning or below zero.
+
+\paragraph{Frozen Code Localization (Exp.~E1/E2) and Sufficiency Probes (Exp.~D2).}
+Transferring the $400$-item Wikipedia linear probe directly to frozen \texttt{SWE-bench} ($N{=}707$, Exp.~E1) improves Hit@3 by $+18.3$ to $+23.8\pp$ over TF-IDF ($33.0\%$), though decoded queries pull ahead at $4\text{B}$ and $9\text{B}$ ($58.8\%$ and $67.3\%$). On \texttt{RepoBench-R} ($N{=}500$, Exp.~E2), combining unweighted attention cues with \texttt{last2\_bm25} adds $+1.4\text{--}2.4\pp$ Top-1 ($21.0\text{--}22.0\%$ vs.\ $19.6\%$) at $5.7\text{--}6.7\times$ lower latency than query generation. For missing-hop detection (\texttt{D2}), collapsing all heads into a single scalar average performs near chance ($0.520\text{--}0.585$ AUROC), whereas per-head ridge probing beats zero-shot decoded Yes/No checks at every scale ($0.819 \to 0.916$ vs.\ $0.578 \to 0.873$).
+
+\section{Hybrid 3:1 GDN / Full-Attention Mechanics}
+\label{app:gdn}
+
+Table~\ref{tab:app_gdn} and Figure~\ref{fig:app_gdn} detail the layer-level experiments behind Section~\ref{sec:hybrid_mech}'s choice to read solely from \texttt{Qwen3.5}'s Full-Attention layers while leaving GDN layers as linear-time context mixers.
+
+\input{tables/app_c_hybrid_gdn.tex}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/fig4_appendix_hybrid_gdn.pdf}
+  \caption{\textbf{Division of labor in hybrid 3:1 GDN / Full-Attention models.} \textbf{(A)} Masking FullAttn document KV collapses open-book QA to the $4.0\%$ closed-book floor even when all $24$ GDN states remain intact (Exp.~F2). \textbf{(B)} An exact backward GDN scattering adjoint provides a small short-range boost on $2$-passage \texttt{2Wiki} (Exp.~A3), but hurts recall on $10\text{--}20$-passage pools.}
+  \label{fig:app_gdn}
+\end{figure}
+
+\paragraph{Backward GDN Scattering Adjoint and State Splicing (Exp.~A3/F3/G3).}
+For a GDN layer updating state $S_t = \alpha_t (I - \beta_t k_t k_t^\top) S_{t-1} + \beta_t k_t v_t^\top$ ($\alpha_t{=}\exp(g_t)$) with query readout $o_q = S_q^\top q_q$, propagating the adjoint vector $u_{t-1} = \alpha_t (I - \beta_t k_t k_t^\top) u_t$ backward from $u_q = q_q$ recovers exact token-to-query value contributions $c(q, p) = \beta_p (k_p^\top u_p)$ in $O(L d_k)$ time, matching explicit FP32 state unrolling within $3.1\times 10^{-6}$ at $0.8\text{B}$ and $1.1\times 10^{-6}$ at $4\text{B}$ (verified on CPU by \texttt{reproduce.py --cpu}). Consistent with \texttt{F2}, splicing independently encoded passages without seam recomputation (Exp.~F3, $N{=}200$) shows that simple GDN delta addition ($41.5\%$ EM) performs nearly identically to exact \emph{HYPIC} composition ($42.0\%$, vs.\ $48.5\%$ sequential encoding), confirming that RoPE-aligned FullAttn KV entries carry the verbatim lookup signal. Snapshotting and restoring hybrid state around a discardable question branch (Exp.~G3) introduces $0.00\pp$ answer drift ($48.00\%$ vs.\ $48.00\%$ EM).
+
+\paragraph{Distractor Tax (Exp.~B0), KV Eviction (Exp.~B1/Ev20), and Frozen Reranking (B2/G2b).}
+Expanding context from $2$ to $20$ passages lowers answerer EM by $9.2\text{--}12.6\pp$ across $0.8\text{B}\text{--}9\text{B}$ (Exp.~B0). Attention-guided FullAttn KV eviction retains $97.6\% / 90.3\%$ of open-book gains at $50\% / 25\%$ token budgets on $4$-passage prompts (Exp.~B1) and beats lexical-overlap pruning by $+20.8\pp$ at $20$ passages (Exp.~Ev20), but still drops $60.1\%$ of gold tokens at a $25\%$ budget ($-4.0\pp$ EM vs.\ full prompts). Our frozen $4\text{B}$ listwise baseline (\texttt{B2}) scores $10\text{--}20$ candidate snippets ($52$ words each in the anchored $[P_1, P_2, C_1,\dots,C_d, Q]$ read branch, $56.8$\,ms median at $d{=}20$; $120$ words in the Stage-0 unrooted listwise benchmark, $67.3$\,ms median); \texttt{G2b} adds rank-$4$ LoRA adapters \citep{hu2022lora} ($\alpha{=}8$, $25\%$ $k$-dropout) on $4\text{B}$ FullAttn \texttt{q/k\_proj} during the read branch ($69.7$\,ms unrooted) while leaving base answerer weights untouched.
+
+\section{Summary of Negative Results}
+\label{app:negatives}
+
+Table~\ref{tab:app_neg} collects the negative results encountered across both our frozen probing experiments and end-to-end \scryomni{} training (Sections~\ref{sec:frozen} and~\ref{sec:boundaries}).
+
+\begin{table}[h]
+\centering
+\caption{\textbf{Negative results across frozen prefill probing and trained \scryomni{}.}}
+\label{tab:app_neg}
+\scriptsize
+\begin{tabular}{lll}
+\toprule
+Experiment / Setting & Model Regime & Outcome \\
+\midrule
+F2 State-Only GDN Memory & Frozen 4B & $3.6\text{--}4.0\%$ EM vs.\ $4.0\%$ closed-book floor ($48.4\%$ with FullAttn KV) \\
+B2-s GDN Adjoint on Long Pools & Frozen $0.8\text{B}\text{--}9\text{B}$ & Hurts recall across all sizes on $10\text{--}20$-passage pools ($-3.0$ to $-14.8\pp$) \\
+A2 Forced \texttt{<think>} ($k{=}8\dots 128$) & Frozen $0.8\text{B}/4\text{B}$ & No gain over $k{=}0$ ($\Delta \le +0.5\pp$, all 95\% CIs spanning or below 0) \\
+A4 Global GDN Decay Scaling & Frozen 4B & Uniform decay rescaling hurts look-back without selective retention \\
+F4 / F5 Query-Free Notes \& Write Gate & Frozen 4B & Query-free norm heuristics underperform on episodic fact gating \\
+B3 / C1 Logit Bias \& Question Reweight & Frozen 4B & Soft attention biasing and question reweighting fail to lift recall \\
+C2-c Logical Contradictions & Frozen $0.8\text{B}\text{--}9\text{B}$ & Prefill probes stall at $48\text{--}63\%$ vs.\ $89\%$ for decoded checks at $4\text{B}/9\text{B}$ \\
+D1 Answer-Correctness Routing & Frozen 4B & Prefill attention does not reliably predict downstream answer errors \\
+E3 Two-Step Opaque-Key Join & Frozen $0.8\text{B}\text{--}9\text{B}$ & Prefill probing collapses to $0.7\text{--}6.0\%$ vs.\ $22.7\text{--}56.0\%$ decoded \\
+G2 / G2b Single-Hop Rank-4 LoRA & 4B LoRA & Trails $0.8\text{B}$ end-to-end multi-hop training ($32.4\%$ vs.\ $66.1\%$ on \texttt{MuSiQue}) \\
+\texttt{RepoBench-R} ($|Y^+|{=}1$) & Trained Omni & Ties matched \pwce{}\texttt{-Omni} ($52.2\%$ vs.\ $52.6\%$ Top-1) \\
+Zero-Shot \texttt{SWE-bench\_Lite} & Trained Omni & Trails \texttt{jina-v3} ($-23.7\pp$), \pwce{} ($-8.7\pp$), and \texttt{bge-m3} ($-8.0\pp$) \\
+\texttt{C2} Probing After Fine-Tuning & Trained Omni & Omissions drop $98.7\%\to 83.3\%$ and contradictions $48.0\%\to 26.0\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Extended \scry{} Results and Ablations}
+\label{app:scry}
+
+Tables~\ref{tab:app_transfer}--\ref{tab:app_stage3} provide the per-answerer transfer breakdown, Head-2 calibration results across seeds and ablations, Stage-1 per-seed means and standard deviations, and the full held-out \texttt{2Wiki} test matrix comparing BF16 and mixed W4/W8 GPTQ. All figures are recomputed from the per-item outputs under \texttt{artifacts/scry\_results/} by \texttt{reproduce.py --cpu}.
+
+\input{tables/app_e_transfer.tex}
+\input{tables/app_e_calibration.tex}
+\input{tables/app_e_per_seed.tex}
+\input{tables/app_e_stage3.tex}
+
+\paragraph{Additional Stage-1 Ablations.}
+On Seed~42 \texttt{MuSiQue-dev}, replacing our shared $48$-head readout across all six FullAttn layers with separate layer-staged heads (Ablation~1A) lowers $3\text{--}4$-hop Chain Recall by $4.5\pp$ ($50.0\% \to 45.6\%$, $95\%$ CI $[-7.0, -1.9]\pp$). Adding $20\text{K}$ \texttt{HotpotQA-train} examples during training (\texttt{mix\_hp20k}, not used in any main-paper or Stage-2/3 checkpoint) lifts \texttt{HotpotQA} recall from $74.4\%$ to $89.6\%$ and title-disjoint \texttt{2Wiki} recall ($N{=}828$) from $75.7\%$ to $85.0\%$, indicating further headroom when training on broader multi-hop data. For \texttt{Qwen4-35B-A3B}, all transfer evaluations use a uniform \texttt{Answer:} assistant prefill after \texttt{<think></think>}.
+
+\section{Reproducibility, Splits, and Hyperparameters}
+\label{app:protocol}
+
+Dataset split manifests, probe weights, and per-item evaluation outputs are bundled in \texttt{artifacts/} and checked against \texttt{artifacts/SHA256SUMS.json} by \texttt{python3 reproduce.py --cpu}.
+
+\begin{itemize}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
+  \item \textbf{Dataset Splits:} Our \texttt{2WikiMultihopQA} evaluation partitions questions into three disjoint splits: \texttt{dev\_1500} ($N{=}1{,}500$, SHA-256 \texttt{f77e02e0...}; indices \texttt{[500:1500]} form the $1{,}000$-item open-corpus dev set), \texttt{confirm\_half1} ($N{=}2{,}642$, \texttt{10002d5d...}, used for frozen probing in Appendix~\ref{app:wave3}), and \texttt{reserve\_half2} ($N{=}2{,}643$, \texttt{764c8d83...}, held out for the final open-corpus evaluation in Section~\ref{sec:open_corpus}). For code retrieval, \texttt{SWE-bench\_Verified $\setminus$ Lite} ($N{=}407$, \texttt{29fa3bfa...}) is kept unused for future multi-hop repository routing.
+  \item \textbf{Training Hyperparameters:} Stage-1 \scry{} trains on $23{,}938$ constant-$K{=}20$ pools ($19{,}938$ \texttt{MuSiQue-train} multi-hop pools with $50\%/35\%/15\%$ full / drop-$1$-hop / drop-all-gold BM25-backfilled dropout plus $4{,}000$ synthetic $1$-hop \texttt{MuSiQue-train} hop-$0$ calibration pools) using AdamW with $\text{lr\_backbone}{=}2\times 10^{-5}$, $\text{lr\_head}{=}10^{-3}$, cosine decay, $5\%$ linear warmup, weight decay $0.01$, effective batch size $8$, loss weights $(\lambda_{\text{Head1}}, \lambda_{\text{Head2}}, \lambda_{\text{Head3}}) = (1.0, 1.0, 0.5)$, margin $1.0$, and $1$ epoch ($2{,}993$ steps) in BF16 ($\approx 17.3$\,GB VRAM, $\approx 27$\,min per seed). \scry{}, \pwce{}, and \texttt{Decoded-SFT-0.8B} use identical pre-computed batch schedules per seed (\texttt{schedule\_sha256}: \texttt{5e8b44537448} for Seed~42, \texttt{ebe95da74269} for Seed~43, \texttt{071478f78bca} for Seed~44). Stage-2 \scryomni{} initializes from Seed~42 and trains for $2{,}500$ steps at $\text{lr\_backbone}{=}10^{-5}$ and $\text{lr\_head}{=}5\times 10^{-4}$ ($5\%$ warmup) on $10\text{K}$ \texttt{MuSiQue} replay, $8\text{K}$ \texttt{RepoBench-R}, and $2\text{K}$ AST docstring-to-definition pools (docstrings stripped from candidate bodies, $40\%$ path-aliasing dropout). Turn-2 BM25 expansion uses \adasparse{} with $k_{\max}{=}8$, $\alpha_{\text{mass}}{=}0.75$, $\tau_{\text{rel}}{=}0.15$, $w_r{=}2$, and sparse weight $\beta{=}6.0$.
+  \item \textbf{Checkpoints and Calibration:} Frozen probe weights for \texttt{Qwen3.5-4B} (\texttt{82d81c6ff379...}), \texttt{Llama-3.1-8B} (\texttt{c968af565502...}), and \texttt{Mistral-7B-v0.3} (\texttt{3efa02d3bef2...}) live under \texttt{artifacts/frozen\_weights/}. For \scryomni{} (Seed~42), \texttt{MuSiQue-dev} calibration yields $\tau_{\text{sel}}{=}0.002$, $\tau_{\text{stop}}{=}0.408163$, and Platt parameters $T{=}2.6826, b{=}1.7239$ (\texttt{id\_calibration.json}, \texttt{f98ca97f2c17...}). Pretrained weights (\texttt{v1.0.0}) are published on Hugging Face at \texttt{repne/scry-0.8b-omni} (commit \texttt{f9e83366b2e33154bf59a3c8a3cd37bc7d77f5b9}) and \texttt{repne/scry-0.8b-omni-w4w8} (commit \texttt{a59f133a95231720ebff85612749cb4fbaaab3ef}).
+\end{itemize}
+
+\end{document}

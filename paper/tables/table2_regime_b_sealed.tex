@@ -1,0 +1,34 @@
+\begin{table}[t]
+\centering
+\caption{\textbf{Two-round open-corpus retrieval over the $398.5$K-passage \texttt{2Wiki} corpus.} Top: development split ($N{=}1{,}000$). Bottom: held-out test split (\texttt{reserve\_half2}, $N{=}2{,}643$). Two-round \texttt{Scry} runs with \texttt{always-escalate} ($41.15$\,ms solo for two passes plus $2.17$\,ms BM25, compressing answerer prompts $3.7\times$ on BM25 and $5.2\times$ on BGE-M3 relative to \texttt{stuff\_top20}).}
+\label{tab:regime_b_sealed}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccc}
+\toprule
+Controller / Operating Point & \multicolumn{2}{c}{BM25 First Stage} & \multicolumn{2}{c}{BGE-M3 First Stage} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+ & Chain (\%) & 4B / 9B EM (\%) & Chain (\%) & 4B / 9B EM (\%) \\
+\midrule
+\multicolumn{5}{l}{\textit{Panel A: Development Split (\texttt{2Wiki[500:1500]}, $N{=}1{,}000$)}} \\
+\texttt{stuff\_top20} (1-round, no routing) & 24.5 & 12.4 / 14.4 & 31.5 & 13.0 / 14.4 \\
+\texttt{jina-reranker-v3} (1-round) & 19.9 & 14.1 / 16.2 & 23.6 & 15.4 / 17.1 \\
+Frozen 4B AdaSparse-IDF (2-round) & 44.8 & 24.1 / 26.1 & -- & -- \\
+Frozen 4B B2 (2-round) & 55.3 & 27.8 / 30.6 & 48.4 & 28.2 / 29.4 \\
+Qwen3.5-4B G2b LoRA (2-round) & 63.5 & 31.1 / 33.7 & 58.5 & 31.8 / 35.5 \\
+Pairwise-CE-0.8B (3-seed, 1-round, no bridge) & 11.1 & 10.6 / 11.7 & 5.6 & 7.4 / 7.6 \\
+Decoded-SFT-0.8B (Seed 42, 2-round) & 38.4 & 23.9 / 26.3 & 26.6 & 24.4 / 25.4 \\
+Scry-0.8B qrepeat (3-seed, bs=1) & 69.7 & 33.3 / 38.4 & 65.4 & 32.4 / 36.5 \\
+\textbf{Scry-0.8B-Omni (Seed 42, bs=1)} & \textbf{71.3} & \textbf{34.2 / 38.4} & \textbf{66.4} & \textbf{32.8 / 37.7} \\
+\midrule
+\multicolumn{5}{l}{\textit{Panel B: Held-Out Test Split (\texttt{reserve\_half2}, $N{=}2{,}643$)}} \\
+Frozen 4B AdaSparse-IDF (2-round) & 45.4 & 25.4 / 28.3 & -- & -- \\
+\texttt{jina-reranker-v3} (1-round) & 20.9 & 13.7 / 15.0 & 23.9 & 15.7 / 16.7 \\
+\texttt{jina-reranker-v3} (2-round PRF) & 42.0 & 22.1 / 24.2 & -- & -- \\
+Pairwise-CE-0.8B-Omni (1-round, no bridge) & 13.7 & 11.6 / 12.6 & 8.9 & 8.5 / 9.0 \\
+\textbf{Scry-0.8B-Omni BF16 (bs=1)} & \textbf{74.1} & \textbf{38.8 / 42.0} & \textbf{65.3} & \textbf{36.2 / 40.0} \\
+Scry-0.8B-Omni Mixed W4/W8 (bs=1) & 73.6 & 38.4 / 41.8 & 65.3 & 36.2 / 39.9 \\
+Scry-0.8B-Omni BF16 (bidir) & 70.1 & 37.5 / 40.7 & 65.1 & 35.2 / 38.3 \\
+\bottomrule
+\end{tabular}
+\end{table}

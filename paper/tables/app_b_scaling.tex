@@ -1,0 +1,17 @@
+\begin{table}[h]
+\centering
+\caption{\textbf{Frozen Read-vs-Write scaling law across Qwen3.5 0.8B--9B.} Each cell reports Prefill Read / Best Decoded Write: A1 Chain Recall (\%, 2Wiki $N{=}1{,}500$, HotpotQA $N{=}500$, MuSiQue $N{=}752$), E1 SWE-bench Hit@3 (\%, $N{=}707$), D2 Sufficiency AUROC, and C2 Omissions / Contradictions (\%).}
+\label{tab:app_scaling}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lccccccc}
+\toprule
+Size & 2Wiki & Hotpot & MuSiQue & SWE Hit@3 & D2 AUROC & C2 Omit & C2 Contr. \\
+\midrule
+Qwen3.5-0.8B & 34.3 / 29.7 & 43.0 / 31.0 & 35.8 / 27.7 & 51.2 / 28.4 & 0.819 / 0.578 & 98.7 / 29.3 & 48.0 / 28.7 \\
+Qwen3.5-2B & 33.7 / 27.3 & 44.2 / 34.4 & 37.5 / 30.3 & 55.3 / 17.0 & 0.862 / 0.761 & 100.0 / 25.3 & 55.3 / 33.3 \\
+Qwen3.5-4B & 42.9 / 38.3 & 47.2 / 39.2 & 41.6 / 34.2 & 55.5 / 58.8 & 0.911 / 0.861 & 100.0 / 88.7 & 62.0 / 89.3 \\
+Qwen3.5-9B & 43.5 / 45.7 & 47.0 / 46.8 & 43.5 / 44.1 & 56.7 / 67.3 & 0.916 / 0.873 & 100.0 / 96.0 & 62.7 / 88.7 \\
+\bottomrule
+\end{tabular}
+\end{table}

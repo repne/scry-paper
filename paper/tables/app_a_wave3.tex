@@ -1,0 +1,22 @@
+\begin{table}[h]
+\centering
+\caption{\textbf{Frozen single-stream attention probing on \texttt{2Wiki} (\texttt{confirm\_half1}, $N{=}2{,}642$, $398.5$K corpus).} Chain Recall / downstream Exact Match (\%) across three frozen model families.}
+\label{tab:app_wave3}
+\scriptsize
+\begin{tabular}{lccc}
+\toprule
+Arm (Chain / EM \%) & Qwen3.5-4B & Llama-3.1-8B & Mistral-7B-v0.3 \\
+\midrule
+whole\_top1 & 19.80 / 15.37 & 19.80 / 17.83 & 19.80 / 11.96 \\
+TF-IDF PRF ($K{=}8$) & 18.89 / 14.84 & 18.89 / 16.84 & 18.89 / 11.70 \\
+Gen3 (2-pass) & 34.25 / 21.99 & 33.12 / 24.11 & 31.68 / 17.83 \\
+GB-w4 (2-pass) & 37.13 / 24.38 & 35.16 / 26.27 & 34.86 / 18.55 \\
+GQ4 (2-pass) & 32.78 / 22.33 & 41.18 / 26.61 & 42.54 / 21.08 \\
+\textbf{LIVE-Ada8 (1-stream)} & 41.33 / 25.47 & 38.87 / 26.04 & 36.83 / 19.19 \\
+DS(Span+Ada8) (1-stream) & 41.82 / 25.59 & 40.08 / 25.93 & 38.83 / 20.10 \\
+DS(Ada8+GQ4) (2-pass) & 42.09 / 25.25 & 44.78 / 27.74 & 44.66 / 22.10 \\
+\midrule
+Isolated $bs{=}1$ mean latency (vs. GQ4) & 119.5\,ms (1.76$\times$) & 116.2\,ms (1.79$\times$) & 142.9\,ms (1.69$\times$) \\
+\bottomrule
+\end{tabular}
+\end{table}
