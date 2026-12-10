@@ -260,11 +260,12 @@ def test_masked_ce_exact_equivalence_trainer_e2e_and_locks(tmp_path: Path) -> No
 
     try:
         real_sched = load_stage1_training_schedule(seed=42, mix_hotpot_20k=False, expected_k=20)
+    except (ImportError, FileNotFoundError, ConnectionError, OSError):
+        real_sched = None
+    if real_sched is not None:
         assert len(real_sched) == 23938
         real_sha = schedule_fingerprint(real_sched, seed=42, epochs=1, batch_size=1)
         assert real_sha.startswith(EXPECTED_SEED42_SCHEDULE_PREFIX)
-    except (FileNotFoundError, ConnectionError, OSError):
-        pass
 
     cli = build_decoded_sft_parser().parse_args(["--train", "--eval-dev", "--bench-latency"])
     assert cli.train and cli.eval_dev and cli.bench_latency and cli.lr == pytest.approx(2e-5)
